@@ -254,23 +254,32 @@ func ResolveIdentityToken(ctx context.Context, issuer, fallback string) (string,
 // TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD, which leaves the untagged token free
 // for other tools. The tagged token wins when both are present.
 //
-// The untagged token may have been minted for another tool, so it is used only
-// when its audience includes the Chainguard issuer. Otherwise the provider
-// would send another service's credential to Chainguard. The tagged token
-// exists only for Chainguard, so it needs no check.
+// Either token is used only when its audience includes the issuer the
+// provider will exchange it with. The untagged token may have been minted for
+// another tool, and the issuer comes from console_api, which the configuration
+// can change. Without the check, the provider could send a credential to a
+// service it wasn't minted for. A tagged token that fails the check falls
+// through to the untagged one.
 func hcpTerraformIdentityToken(ctx context.Context, issuer string) string {
-	if tok := os.Getenv("TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD"); tok != "" {
-		return tok
+	tagged := hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD", "TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD")
+	if tagged != "" {
+		return tagged
 	}
+	return hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN", "TFC_WORKLOAD_IDENTITY_AUDIENCE")
+}
 
-	tok := os.Getenv("TFC_WORKLOAD_IDENTITY_TOKEN")
+// hcpTokenForIssuer returns the token in tokenVar if its audience includes
+// issuer. Otherwise it logs a warning naming audienceVar, the workspace
+// variable that sets the token's audience, and returns "".
+func hcpTokenForIssuer(ctx context.Context, issuer, tokenVar, audienceVar string) string {
+	tok := os.Getenv(tokenVar)
 	if tok == "" {
 		return ""
 	}
 	audiences, err := auth.ExtractAudiences(tok)
 	if err != nil || !slices.Contains(audiences, issuer) {
-		tflog.Warn(ctx, fmt.Sprintf("ignoring TFC_WORKLOAD_IDENTITY_TOKEN: its audience %v does not include %q; "+
-			"set TFC_WORKLOAD_IDENTITY_AUDIENCE to %q, or use TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD", audiences, issuer, issuer))
+		tflog.Warn(ctx, fmt.Sprintf("ignoring %s: its audience %v does not include %q; set %s to %q",
+			tokenVar, audiences, issuer, audienceVar, issuer))
 		return ""
 	}
 	return tok

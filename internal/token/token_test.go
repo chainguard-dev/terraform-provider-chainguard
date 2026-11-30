@@ -146,6 +146,7 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 	const issuer = "https://issuer.example.test"
 	untaggedForChainguard := fakeIDToken(issuer)
 	untaggedForOtherTool := fakeIDToken("https://vault.example.test")
+	taggedForChainguard := fakeIDToken(issuer)
 	taggedForOtherTool := fakeIDToken("https://vault.example.test")
 
 	tests := map[string]struct {
@@ -170,26 +171,35 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 		},
 		"tagged token wins over untagged": {
 			hcpToken:  untaggedForChainguard,
-			hcpTagged: "hcp-tagged-token",
-			want:      "hcp-tagged-token",
+			hcpTagged: taggedForChainguard,
+			want:      taggedForChainguard,
 		},
-		"tagged token is used without an audience check": {
+		"tagged token for another audience is ignored": {
 			hcpTagged: taggedForOtherTool,
-			want:      taggedForOtherTool,
+			want:      "",
+		},
+		"tagged token for another audience falls through to untagged": {
+			hcpToken:  untaggedForChainguard,
+			hcpTagged: taggedForOtherTool,
+			want:      untaggedForChainguard,
+		},
+		"tagged token that isn't a JWT is ignored": {
+			hcpTagged: "not-a-jwt",
+			want:      "",
 		},
 		"configured identity_token wins over HCP Terraform token": {
 			identityToken: "configured-token",
-			hcpTagged:     "hcp-tagged-token",
+			hcpTagged:     taggedForChainguard,
 			want:          "configured-token",
 		},
 		"TF_CHAINGUARD_IDENTITY_TOKEN wins over HCP Terraform token": {
 			envToken:  "explicit-env-token",
-			hcpTagged: "hcp-tagged-token",
+			hcpTagged: taggedForChainguard,
 			want:      "explicit-env-token",
 		},
 		"ambient credentials win over HCP Terraform token": {
 			ambient:   true,
-			hcpTagged: "hcp-tagged-token",
+			hcpTagged: taggedForChainguard,
 			want:      "fresh-ambient-token",
 		},
 		"no token source returns empty": {

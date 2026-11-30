@@ -144,15 +144,19 @@ The identity must trust the issuer `https://app.terraform.io`, and its subject
 pattern must match both run phases, for example
 `^organization:<org>:project:[^:]+:workspace:<workspace>:run_phase:(plan|apply)$`.
 
-The provider uses the untagged `TFC_WORKLOAD_IDENTITY_TOKEN` only when its
-audience is `https://issuer.enforce.dev`. Otherwise it logs a warning and
-ignores the token, so it never sends a token minted for another tool to
-Chainguard. If another tool in the workspace already uses
-`TFC_WORKLOAD_IDENTITY_AUDIENCE`, set `TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD`
+If another tool in the workspace already uses `TFC_WORKLOAD_IDENTITY_AUDIENCE`,
+set `TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD` to `https://issuer.enforce.dev`
 instead. The provider prefers the resulting
-`TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD` over the untagged token. The provider
-uses an HCP Terraform token only when `TF_CHAINGUARD_IDENTITY_TOKEN`, ambient
-credentials, and `identity_token` are all unset.
+`TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD` over the untagged
+`TFC_WORKLOAD_IDENTITY_TOKEN`.
+
+The provider uses either token only when its audience is
+`https://issuer.enforce.dev`. Otherwise it logs a warning and ignores the
+token. This way it never sends a token minted for another tool to Chainguard,
+or a token minted for Chainguard to another endpoint, such as one set in
+`console_api`. The provider uses an HCP Terraform token only when
+`TF_CHAINGUARD_IDENTITY_TOKEN`, ambient credentials, and `identity_token` are
+all unset.
 
 Plan-phase tokens get the identity's full access, and VCS-driven workspaces run
 speculative plans on pull requests by default. Code in a pull request can then
