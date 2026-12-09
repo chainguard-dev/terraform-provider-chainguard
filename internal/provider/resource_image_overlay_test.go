@@ -12,6 +12,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 type testOverlay struct {
@@ -49,17 +51,18 @@ func TestImageOverlay(t *testing.T) {
 `,
 	}
 
-	// Changing packages forces replacement of the overlay, which in turn
-	// forces replacement of the binding (overlay_id changes).
-	update := testOverlay{
-		orgName:  orgName,
-		name:     name,
-		packages: `["curl", "jq"]`,
-		selector: `
+	// Changing packages updates the overlay in place, so the binding
+	// keeps pointing at the same overlay and is left alone.
+	packagesUpdate := original
+	packagesUpdate.packages = `["curl", "jq"]`
+
+	// Changing the selector kind forces replacement of the binding.
+	update := packagesUpdate
+	update.selector = `
     kind = "VARIANT"
     variant_type = "DEV"
-`,
-	}
+`
+	var overlayID, bindingID string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -79,6 +82,8 @@ func TestImageOverlay(t *testing.T) {
 						`chainguard_group.overlay_org`, `id`),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay.example`, `packages.0`, "curl"),
 					resource.TestCheckResourceAttrSet(`chainguard_image_overlay.example`, `id`),
+					captureAttr(`chainguard_image_overlay.example`, `id`, &overlayID),
+					captureAttr(`chainguard_image_overlay_binding.example`, `id`, &bindingID),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.kind`, "EXACT"),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.tags.0`, "latest"),
 					resource.TestCheckResourceAttrPair(
@@ -100,14 +105,29 @@ func TestImageOverlay(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 			},
-			// Replacement testing: new packages replace the overlay and
-			// (via overlay_id) the binding; the new selector kind also
-			// forces binding replacement.
+			// In-place update testing: new packages update the overlay
+			// without replacing it or touching its binding.
 			{
-				Config: testImageOverlay(update),
+				Config: testImageOverlay(packagesUpdate),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(`chainguard_image_overlay.example`, plancheck.ResourceActionUpdate),
+						plancheck.ExpectResourceAction(`chainguard_image_overlay_binding.example`, plancheck.ResourceActionNoop),
+					},
+				},
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr(`chainguard_image_overlay.example`, `packages.0`, "curl"),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay.example`, `packages.1`, "jq"),
+					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay.example`, `id`, &overlayID),
+					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay_binding.example`, `id`, &bindingID),
+				),
+			},
+			// Replacement testing: the new selector kind forces binding
+			// replacement; the overlay itself is unchanged.
+			{
+				Config: testImageOverlay(update),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay.example`, `id`, &overlayID),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.kind`, "VARIANT"),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.variant_type`, "DEV"),
 					resource.TestCheckNoResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.tags`),
@@ -115,6 +135,19 @@ func TestImageOverlay(t *testing.T) {
 			},
 		},
 	})
+}
+
+// captureAttr records a resource attribute so a later step can assert
+// it did not change.
+func captureAttr(name, key string, dst *string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("resource %s not found in state", name)
+		}
+		*dst = rs.Primary.Attributes[key]
+		return nil
+	}
 }
 
 func testImageOverlay(o testOverlay) string {
@@ -153,6 +186,8 @@ func TestImageOverlayConfig(t *testing.T) {
 	clients := testAccV2Client(t)
 	orgName := acctest.RandString(10)
 	name := acctest.RandString(10)
+	renamed := acctest.RandString(10)
+	var overlayID string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -161,7 +196,7 @@ func TestImageOverlayConfig(t *testing.T) {
 		Steps: []resource.TestStep{
 			// Create and Read testing with a full config instead of packages.
 			{
-				Config: testImageOverlayConfig(orgName, name),
+				Config: testImageOverlayConfig(orgName, name, "UTC"),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr(`chainguard_image_overlay.config_example`, `name`, name),
 					resource.TestCheckResourceAttrPair(
@@ -170,6 +205,21 @@ func TestImageOverlayConfig(t *testing.T) {
 					resource.TestCheckResourceAttrSet(`chainguard_image_overlay.config_example`, `config`),
 					resource.TestCheckNoResourceAttr(`chainguard_image_overlay.config_example`, `packages`),
 					resource.TestCheckResourceAttrSet(`chainguard_image_overlay.config_example`, `id`),
+					captureAttr(`chainguard_image_overlay.config_example`, `id`, &overlayID),
+				),
+			},
+			// In-place update testing: a rename and a config change apply
+			// together without replacing the overlay.
+			{
+				Config: testImageOverlayConfig(orgName, renamed, "Europe/Paris"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(`chainguard_image_overlay.config_example`, plancheck.ResourceActionUpdate),
+					},
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(`chainguard_image_overlay.config_example`, `name`, renamed),
+					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay.config_example`, `id`, &overlayID),
 				),
 			},
 			// ImportState testing. An imported overlay is packages-managed
@@ -185,7 +235,7 @@ func TestImageOverlayConfig(t *testing.T) {
 	})
 }
 
-func testImageOverlayConfig(orgName, name string) string {
+func testImageOverlayConfig(orgName, name, tz string) string {
 	const tmpl = `
 # Overlays can only be created on an organization's root group, so the test
 # owns a throwaway org rather than using TF_ACC_GROUP_ID (a nested folder).
@@ -202,7 +252,7 @@ resource "chainguard_image_overlay" "config_example" {
       packages = ["curl"]
     }
     environment = {
-      TZ = "UTC"
+      TZ = %q
     }
     annotations = {
       "com.example/note" = "hi"
@@ -210,7 +260,7 @@ resource "chainguard_image_overlay" "config_example" {
   })
 }
 `
-	return fmt.Sprintf(tmpl, orgName, name)
+	return fmt.Sprintf(tmpl, orgName, name, tz)
 }
 
 func TestValidOverlayConfigValue(t *testing.T) {
