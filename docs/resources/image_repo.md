@@ -3,12 +3,12 @@
 page_title: "chainguard_image_repo Resource - terraform-provider-chainguard"
 subcategory: ""
 description: |-
-  Image repo (note: delete is purposefully a no-op).
+  Image repo. Deletion is protected by default; see the deletion_protection attribute.
 ---
 
 # chainguard_image_repo (Resource)
 
-Image repo (note: delete is purposefully a no-op).
+Image repo. Deletion is protected by default; see the deletion_protection attribute.
 
 ## Example Usage
 
@@ -98,15 +98,30 @@ apply.
 ### Add or remove images
 
 To add another container image, add its name to the `for_each` list and run
-`terraform apply`. To stop syncing one, remove it from the list.
+`terraform apply`. Removing a name from the list deletes that repo, which
+`deletion_protection` blocks by default, as the next section describes.
 
-As of this writing, you cannot delete image repos through Terraform. To remove
-an image repository, delete it with `chainctl` before running
-`terraform destroy`:
+### Delete image repos
 
-```shell
-chainctl images repos delete <repo-name> --parent <organization-name>
-```
+Deleting an image repo permanently removes it and its tags from your registry,
+so Terraform refuses to delete a repo while its `deletion_protection` attribute
+is unset or `true`. A plan that would delete a protected repo warns you, and the
+apply fails with the repo left in place and in state.
+
+To delete a repo through Terraform:
+
+1. Set `deletion_protection = false` on the repo and run `terraform apply`.
+   This changes nothing in your registry.
+2. Remove the repo from your configuration, or run `terraform destroy`, and
+   apply.
+
+The setting is read from Terraform state, so both steps are needed: setting it
+to `false` and deleting in the same apply still fails. In the `for_each`
+example above, add `deletion_protection = false` to the resource block if you
+want removing a name from the list to delete that repo.
+
+Changing a repo's `parent_id` also deletes it, because Terraform replaces the
+repo, and `deletion_protection` blocks that the same way.
 
 Grant access to the repos with the
 [`chainguard_rolebinding` resource](rolebinding.md). To inspect a repo's
@@ -126,6 +141,7 @@ available tags, use the
 - `active_tags` (List of String) List of active tags for this repo.
 - `aliases` (List of String) Known aliases for a given image.
 - `bundles` (List of String) List of bundles associated with this repo. Allowed values are enforced by the Chainguard API.
+- `deletion_protection` (Boolean) Whether Terraform is blocked from deleting this image repo. Unset is treated as true. To delete the repo, set this to false and apply before destroying it or removing it from configuration.
 - `description` (String) The short description of this repo.
 - `readme` (String) The README for this repo.
 - `sync_config` (Block, Optional) Configuration for catalog syncing. (see [below for nested schema](#nestedblock--sync_config))

@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 package provider
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"regexp"
@@ -14,18 +15,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 type testRepo struct {
-	parentID   string
-	name       string
-	bundles    string
-	readme     string
-	tier       string
-	aliases    string
-	activeTags string
+	parentID           string
+	name               string
+	bundles            string
+	readme             string
+	tier               string
+	aliases            string
+	activeTags         string
+	deletionProtection string
 }
 
 func TestImageRepo(t *testing.T) {
@@ -59,6 +66,10 @@ func TestImageRepo(t *testing.T) {
 		aliases:    `["image:97", "image:98", "image:99"]`,
 		activeTags: `["tag4", "tag5", "tag6"]`,
 	}
+
+	// Unlock deletion so the framework's final destroy can succeed.
+	unprotected := update2
+	unprotected.deletionProtection = "false"
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -125,6 +136,23 @@ func TestImageRepo(t *testing.T) {
 					resource.TestCheckResourceAttr(`chainguard_image_repo.example`, `active_tags.2`, "tag6"),
 				),
 			},
+
+			// Destroy while deletion_protection is unset (null): protected by default.
+			{
+				Config:      testImageRepo(update2),
+				Destroy:     true,
+				ExpectError: regexp.MustCompile(`deletion_protection`),
+			},
+
+			// Apply deletion_protection = false to unlock deletion. The
+			// framework's automatic final destroy plus CheckDestroy proves
+			// the repo is then really deleted.
+			{
+				Config: testImageRepo(unprotected),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(`chainguard_image_repo.example`, `deletion_protection`, "false"),
+				),
+			},
 		},
 	})
 }
@@ -157,6 +185,7 @@ resource "chainguard_image_repo" "example" {
   %s
   %s
   %s
+  %s
 }
 `
 	var bundlesLine string
@@ -184,7 +213,12 @@ resource "chainguard_image_repo" "example" {
 		activeTagsLine = fmt.Sprintf("active_tags = %s", repo.activeTags)
 	}
 
-	return fmt.Sprintf(tmpl, repo.parentID, repo.name, bundlesLine, readmeLine, tierLine, aliasesLine, activeTagsLine)
+	var deletionProtectionLine string
+	if repo.deletionProtection != "" {
+		deletionProtectionLine = fmt.Sprintf("deletion_protection = %s", repo.deletionProtection)
+	}
+
+	return fmt.Sprintf(tmpl, repo.parentID, repo.name, bundlesLine, readmeLine, tierLine, aliasesLine, activeTagsLine, deletionProtectionLine)
 }
 
 func TestLockRepo_SameKeySerializes(t *testing.T) {
@@ -238,5 +272,113 @@ func TestLockRepo_CleansUpEntries(t *testing.T) {
 
 	if exists {
 		t.Error("expected map entry to be cleaned up after unlock")
+	}
+}
+
+func TestImageRepo_ModifyPlan(t *testing.T) {
+	const (
+		repoID    = "parent/repo"
+		oldParent = "parent"
+		newParent = "other"
+	)
+	protectedSummary := "image repo protected from deletion"
+	permanentSummary := "image repo deletion is permanent"
+
+	tests := []struct {
+		name        string
+		state       map[string]any // nil means the resource does not exist yet
+		plan        map[string]any // nil means the resource is being destroyed
+		wantSummary string         // empty means no diagnostics
+	}{{
+		name:  "create",
+		plan:  map[string]any{"parent_id": oldParent},
+		state: nil,
+	}, {
+		name:        "destroy with protection unset",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent},
+		wantSummary: protectedSummary,
+	}, {
+		name:        "destroy with protection true",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": true},
+		wantSummary: protectedSummary,
+	}, {
+		name:        "destroy with protection false",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
+		wantSummary: permanentSummary,
+	}, {
+		name:  "in-place update",
+		state: map[string]any{"id": repoID, "parent_id": oldParent},
+		plan:  map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
+	}, {
+		name:        "replace with protection unset",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent},
+		plan:        map[string]any{"id": repoID, "parent_id": newParent},
+		wantSummary: protectedSummary,
+	}, {
+		name:        "replace with protection false",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
+		plan:        map[string]any{"id": repoID, "parent_id": newParent, "deletion_protection": false},
+		wantSummary: permanentSummary,
+	}, {
+		name:  "replace with unknown parent",
+		state: map[string]any{"id": repoID, "parent_id": oldParent},
+		plan:  map[string]any{"id": repoID, "parent_id": types.StringUnknown()},
+	}}
+
+	ctx := context.Background()
+	r := &imageRepoResource{}
+	var schemaResp fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("Schema: %v", schemaResp.Diagnostics)
+	}
+	s := schemaResp.Schema
+	objType, ok := s.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema type: got %T, want tftypes.Object", s.Type().TerraformType(ctx))
+	}
+	nullRaw := tftypes.NewValue(objType, nil)
+
+	// build returns a value with every attribute null except those in attrs.
+	build := func(t *testing.T, attrs map[string]any) tftypes.Value {
+		t.Helper()
+		if attrs == nil {
+			return nullRaw
+		}
+		vals := make(map[string]tftypes.Value, len(objType.AttributeTypes))
+		for name, at := range objType.AttributeTypes {
+			vals[name] = tftypes.NewValue(at, nil)
+		}
+		st := tfsdk.State{Schema: s, Raw: tftypes.NewValue(objType, vals)}
+		for k, v := range attrs {
+			if d := st.SetAttribute(ctx, path.Root(k), v); d.HasError() {
+				t.Fatalf("SetAttribute(%s): %v", k, d)
+			}
+		}
+		return st.Raw
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := fwresource.ModifyPlanRequest{
+				State: tfsdk.State{Schema: s, Raw: build(t, tt.state)},
+				Plan:  tfsdk.Plan{Schema: s, Raw: build(t, tt.plan)},
+			}
+			resp := fwresource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: req.Plan.Raw}}
+			r.ModifyPlan(ctx, req, &resp)
+
+			if resp.Diagnostics.ErrorsCount() > 0 {
+				t.Fatalf("ModifyPlan returned errors: %v", resp.Diagnostics)
+			}
+			if tt.wantSummary == "" {
+				if len(resp.Diagnostics) != 0 {
+					t.Fatalf("ModifyPlan diagnostics: got %v, want none", resp.Diagnostics)
+				}
+				return
+			}
+			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Summary() != tt.wantSummary {
+				t.Fatalf("ModifyPlan diagnostics: got %v, want one warning %q", resp.Diagnostics, tt.wantSummary)
+			}
+		})
 	}
 }

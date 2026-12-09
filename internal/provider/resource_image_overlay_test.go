@@ -130,6 +130,9 @@ resource "chainguard_group" "overlay_org" {
 resource "chainguard_image_repo" "overlay_example" {
   parent_id = chainguard_group.overlay_org.id
   name      = %q
+
+  # Lets the test's final destroy delete the repo.
+  deletion_protection = false
 }
 
 resource "chainguard_image_overlay" "example" {
