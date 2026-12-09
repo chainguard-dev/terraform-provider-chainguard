@@ -3,12 +3,12 @@
 page_title: "chainguard_image_overlay Resource - terraform-provider-chainguard"
 subcategory: ""
 description: |-
-  A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding.
+  A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. In an organization that requires approval for overlay changes, an update is submitted as a proposal: the apply reports an error, and the change goes live once the proposal is approved.
 ---
 
 # chainguard_image_overlay (Resource)
 
-A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding.
+A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. In an organization that requires approval for overlay changes, an update is submitted as a proposal: the apply reports an error, and the change goes live once the proposal is approved.
 
 ## Example Usage
 
