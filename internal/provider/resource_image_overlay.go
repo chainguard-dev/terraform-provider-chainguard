@@ -15,7 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -25,6 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	regv2 "chainguard.dev/sdk/proto/chainguard/platform/registry/v2beta1"
 	"chainguard.dev/sdk/uidp"
@@ -81,10 +81,7 @@ func (r *imageOverlayResource) ConfigValidators(context.Context) []resource.Conf
 // Schema defines the schema for the resource.
 func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding.",
-		// NB: There is no overlay update method so all attributes must
-		// have a RequiresReplace PlanModifier. The API workflow is
-		// delete-and-recreate.
+		Description: "A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. In an organization that requires approval for overlay changes, an update is submitted as a proposal: the apply reports an error, and the change goes live once the proposal is approved.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:   "The UIDP of this overlay.",
@@ -100,9 +97,8 @@ func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"name": schema.StringAttribute{
-				Description:   "The name of this overlay, unique among the group's overlays.",
-				Required:      true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description: "The name of this overlay, unique among the group's overlays.",
+				Required:    true,
 				Validators: []validator.String{
 					validators.Name(),
 				},
@@ -111,9 +107,6 @@ func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaReques
 				Description: "Packages to append to images the overlay is bound to. Exactly one of packages or config must be set.",
 				Optional:    true,
 				ElementType: types.StringType,
-				PlanModifiers: []planmodifier.List{
-					listplanmodifier.RequiresReplace(),
-				},
 				Validators: []validator.List{
 					listvalidator.SizeAtLeast(1),
 				},
@@ -121,9 +114,6 @@ func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaReques
 			"config": schema.StringAttribute{
 				Description: "A json-encoded Custom Assembly overlay configuration, the same CustomOverlay shape as an image repo's custom_overlay: contents (packages, runtime_repositories, runtime_keyring), environment, annotations, accounts, and certificates. Exactly one of packages or config must be set.",
 				Optional:    true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
 				Validators: []validator.String{
 					validators.ValidateStringFuncs(validOverlayConfigValue),
 				},
@@ -232,41 +222,121 @@ func (r *imageOverlayResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	state.ID = types.StringValue(overlay.GetUid())
-	state.ParentID = types.StringValue(uidp.Parent(overlay.GetUid()))
-	state.Name = types.StringValue(overlay.GetName())
-
-	if state.Config.IsNull() {
-		// packages-managed (or freshly imported): mirror the server's
-		// package list, the only content packages can express.
-		packages, diags := types.ListValueFrom(ctx, types.StringType, overlay.GetConfig().GetContents().GetPackages())
-		resp.Diagnostics.Append(diags...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-		state.Packages = packages
-	} else {
-		// config-managed: refresh the json only when the server config
-		// diverges semantically. protojson output is not byte-stable, so
-		// a textual refresh would produce perpetual diffs.
-		current := &regv2.CustomOverlay{}
-		if err := protojson.Unmarshal([]byte(state.Config.ValueString()), current); err != nil || !proto.Equal(current, overlay.GetConfig()) {
-			rendered, err := protojson.Marshal(overlay.GetConfig())
-			if err != nil {
-				resp.Diagnostics.AddError("rendering overlay config", err.Error())
-				return
-			}
-			state.Config = types.StringValue(string(rendered))
-		}
+	resp.Diagnostics.Append(overlayToModel(ctx, overlay, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
+// overlayToModel refreshes m from the server's overlay. The content
+// attribute m already uses (packages or config) decides which one is
+// refreshed.
+func overlayToModel(ctx context.Context, overlay *regv2.Overlay, m *imageOverlayResourceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	m.ID = types.StringValue(overlay.GetUid())
+	m.ParentID = types.StringValue(uidp.Parent(overlay.GetUid()))
+	m.Name = types.StringValue(overlay.GetName())
+
+	if m.Config.IsNull() {
+		// packages-managed (or freshly imported): mirror the server's
+		// package list, the only content packages can express.
+		packages, d := types.ListValueFrom(ctx, types.StringType, overlay.GetConfig().GetContents().GetPackages())
+		diags.Append(d...)
+		if diags.HasError() {
+			return diags
+		}
+		m.Packages = packages
+		return diags
+	}
+
+	// config-managed: refresh the json only when the server config
+	// diverges semantically. protojson output is not byte-stable, so
+	// a textual refresh would produce perpetual diffs.
+	current := &regv2.CustomOverlay{}
+	if err := protojson.Unmarshal([]byte(m.Config.ValueString()), current); err != nil || !proto.Equal(current, overlay.GetConfig()) {
+		rendered, err := protojson.Marshal(overlay.GetConfig())
+		if err != nil {
+			diags.AddError("rendering overlay config", err.Error())
+			return diags
+		}
+		m.Config = types.StringValue(string(rendered))
+	}
+	return diags
+}
+
 // Update updates the resource and sets the updated Terraform state on success.
-func (r *imageOverlayResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// All attributes require replacement, so this is never invoked.
-	resp.Diagnostics.AddError("update unsupported", "Updating an image overlay is not supported; overlays are replaced.")
+func (r *imageOverlayResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state imageOverlayResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	tflog.Info(ctx, fmt.Sprintf("update image overlay request: %s", state.ID))
+
+	// update returns the state to record even when it fails, so a
+	// change the API did not apply is not recorded as applied.
+	next, diags := r.update(ctx, plan, state)
+	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// update applies the difference between state and plan in place and
+// returns the model to record: plan when the change went live, the
+// server's overlay when the API accepted it without applying it, and
+// state when the call failed.
+func (r *imageOverlayResource) update(ctx context.Context, plan, state imageOverlayResourceModel) (imageOverlayResourceModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	config, d := overlayConfigFromModel(ctx, plan)
+	diags.Append(d...)
+	if diags.HasError() {
+		return state, diags
+	}
+
+	var paths []string
+	if plan.Name.ValueString() != state.Name.ValueString() {
+		paths = append(paths, "name")
+	}
+	// Compare content semantically: moving between packages and an
+	// equivalent config, or reformatting the json, changes nothing on
+	// the server and should not cut a new overlay revision.
+	if prior, d := overlayConfigFromModel(ctx, state); d.HasError() || !proto.Equal(prior, config) {
+		paths = append(paths, "config")
+	}
+	if len(paths) == 0 {
+		return plan, diags
+	}
+
+	// A masked config replaces the stored config wholesale, so sending
+	// the full plan content is what makes removals take effect.
+	overlay, err := r.prov.clientV2.Registry().OverlaysService().UpdateOverlay(ctx, &regv2.UpdateOverlayRequest{
+		Overlay: &regv2.Overlay{
+			Uid:    state.ID.ValueString(),
+			Name:   plan.Name.ValueString(),
+			Config: config,
+		},
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: paths},
+	})
+	if err != nil {
+		diags.Append(errorToDiagnostic(err, fmt.Sprintf("failed to update image overlay %q", state.ID.ValueString())))
+		return state, diags
+	}
+
+	// An organization that requires approval turns the update into a
+	// proposal: the call succeeds but returns the live overlay, which
+	// still has its previous content.
+	if overlay.GetName() != plan.Name.ValueString() || !proto.Equal(overlay.GetConfig(), config) {
+		live := state
+		diags.Append(overlayToModel(ctx, overlay, &live)...)
+		diags.AddError("image overlay update not applied",
+			fmt.Sprintf("The API accepted the update to image overlay %q but returned it without the requested changes. "+
+				"If the organization requires approval for overlay changes, the update was submitted as a proposal and goes live once it is approved. "+
+				"Otherwise another client changed the overlay at the same time. "+
+				"The Terraform state records the live overlay, so the next plan shows the change again.", state.ID.ValueString()))
+		return live, diags
+	}
+	return plan, diags
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
