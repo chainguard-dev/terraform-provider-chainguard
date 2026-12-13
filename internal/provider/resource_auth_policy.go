@@ -160,9 +160,7 @@ func (r *authPolicyResource) Read(ctx context.Context, req resource.ReadRequest,
 	tflog.Info(ctx, fmt.Sprintf("read auth policy request: %s", state.ID))
 
 	id := state.ID.ValueString()
-	policy, err := withRetry(ctx, "get auth policy", func(ctx context.Context) (*iamv2.AuthPolicy, error) {
-		return r.prov.clientV2GA.IAM().AuthPoliciesService().GetAuthPolicy(ctx, &iamv2.GetAuthPolicyRequest{Uid: id})
-	})
+	policy, err := retryRead(ctx, "get auth policy", r.prov.clientV2GA.IAM().AuthPoliciesService().GetAuthPolicy, &iamv2.GetAuthPolicyRequest{Uid: id})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			// The organization was deleted outside TF, remove from state.

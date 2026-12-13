@@ -726,10 +726,8 @@ func (r *identityResource) Read(ctx context.Context, req resource.ReadRequest, r
 
 	// Query for the identity to update state
 	identID := state.ID.ValueString()
-	ident, err := withRetry(ctx, "get identity", func(ctx context.Context) (*iamv2.Identity, error) {
-		return r.prov.clientV2.IAM().IdentitiesService().GetIdentity(ctx, &iamv2.GetIdentityRequest{
-			Uid: identID,
-		})
+	ident, err := retryRead(ctx, "get identity", r.prov.clientV2.IAM().IdentitiesService().GetIdentity, &iamv2.GetIdentityRequest{
+		Uid: identID,
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {

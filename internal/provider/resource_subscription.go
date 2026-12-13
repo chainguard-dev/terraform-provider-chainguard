@@ -128,10 +128,8 @@ func (r *subscriptionResource) Read(ctx context.Context, req resource.ReadReques
 	}
 	tflog.Info(ctx, fmt.Sprintf("read subscription request: %s", state.ID))
 
-	subList, err := withRetry(ctx, "list subscriptions", func(ctx context.Context) (*events.SubscriptionList, error) {
-		return r.prov.client.IAM().Subscriptions().List(ctx, &events.SubscriptionFilter{
-			Id: state.ID.ValueString(),
-		})
+	subList, err := retryRead(ctx, "list subscriptions", r.prov.client.IAM().Subscriptions().List, &events.SubscriptionFilter{
+		Id: state.ID.ValueString(),
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list subscriptions"))

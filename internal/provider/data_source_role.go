@@ -124,10 +124,8 @@ func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	tflog.Info(ctx, "read role data-source request", map[string]any{"input-params": data.InputParams()})
 
 	if data.ID.ValueString() != "" {
-		role, err := withRetry(ctx, "get role", func(ctx context.Context) (*iamv2.Role, error) {
-			return d.prov.clientV2.IAM().RolesService().GetRole(ctx, &iamv2.GetRoleRequest{
-				Uid: data.ID.ValueString(),
-			})
+		role, err := retryRead(ctx, "get role", d.prov.clientV2.IAM().RolesService().GetRole, &iamv2.GetRoleRequest{
+			Uid: data.ID.ValueString(),
 		})
 		if err != nil {
 			resp.Diagnostics.Append(errorToDiagnostic(err, "failed to get role"))

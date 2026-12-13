@@ -429,10 +429,8 @@ func (r *accountAssociationsResource) Read(ctx context.Context, req resource.Rea
 	id := state.ID.ValueString()
 	tflog.Info(ctx, fmt.Sprintf("read account association request for group: %s", id))
 
-	assoc, err := withRetry(ctx, "get account association", func(ctx context.Context) (*iamv2.AccountAssociation, error) {
-		return r.prov.clientV2.IAM().AccountAssociationsService().GetAccountAssociation(ctx, &iamv2.GetAccountAssociationRequest{
-			Uid: id,
-		})
+	assoc, err := retryRead(ctx, "get account association", r.prov.clientV2.IAM().AccountAssociationsService().GetAccountAssociation, &iamv2.GetAccountAssociationRequest{
+		Uid: id,
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {

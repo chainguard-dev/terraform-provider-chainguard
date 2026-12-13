@@ -94,10 +94,8 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	tflog.Info(ctx, fmt.Sprintf("read group data-source request: name=%s, parent_id=%s", data.Name, data.ParentID))
 
 	if data.ID.ValueString() != "" {
-		g, err := withRetry(ctx, "get group", func(ctx context.Context) (*iamv2.Group, error) {
-			return d.prov.clientV2.IAM().GroupsService().GetGroup(ctx, &iamv2.GetGroupRequest{
-				Uid: data.ID.ValueString(),
-			})
+		g, err := retryRead(ctx, "get group", d.prov.clientV2.IAM().GroupsService().GetGroup, &iamv2.GetGroupRequest{
+			Uid: data.ID.ValueString(),
 		})
 		if err != nil {
 			resp.Diagnostics.Append(errorToDiagnostic(err, "failed to get group"))

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -74,6 +75,18 @@ func backoffDelay(baseDelay time.Duration, attempt int) time.Duration {
 // fn must be idempotent; only read-only / lookup calls should use this.
 func withRetry[T any](ctx context.Context, operation string, fn func(context.Context) (T, error)) (T, error) {
 	return withRetryWithDelay(ctx, operation, retryBaseDelay, fn)
+}
+
+// retryRead calls rpc with req through withRetry.
+//
+// It is the only caller of withRetry outside tests, and rpc must be a read
+// method of a Chainguard SDK client, such as GetRole. TestRetryBoundary
+// enforces both. Accepting a closure would let a retry replay a write after
+// an ambiguous error.
+func retryRead[Req, Resp any](ctx context.Context, operation string, rpc func(context.Context, Req, ...grpc.CallOption) (Resp, error), req Req) (Resp, error) {
+	return withRetry(ctx, operation, func(ctx context.Context) (Resp, error) {
+		return rpc(ctx, req)
+	})
 }
 
 // withRetryWithDelay is withRetry with an injectable base delay so tests can

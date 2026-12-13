@@ -97,9 +97,7 @@ func (d *identityDataSource) Read(ctx context.Context, req datasource.ReadReques
 		Subject: data.Subject.ValueString(),
 		Issuer:  data.Issuer.ValueString(),
 	}
-	id, err := withRetry(ctx, "lookup identity", func(ctx context.Context) (*iam.Identity, error) {
-		return d.prov.client.IAM().Identities().Lookup(ctx, lr)
-	})
+	id, err := retryRead(ctx, "lookup identity", d.prov.client.IAM().Identities().Lookup, lr)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			resp.Diagnostics.Append(dataNotFound("identity", "" /* extra */, data))

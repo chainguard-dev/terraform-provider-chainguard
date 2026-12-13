@@ -182,10 +182,8 @@ func (r *groupInviteResource) Read(ctx context.Context, req resource.ReadRequest
 	tflog.Info(ctx, fmt.Sprintf("read group invite request: %s", state.ID))
 
 	// Query for the group invite using GetGroupInvite instead of List-by-ID.
-	_, err := withRetry(ctx, "get group invite", func(ctx context.Context) (*iamv2.GroupInvite, error) {
-		return r.prov.clientV2.IAM().GroupInvitesService().GetGroupInvite(ctx, &iamv2.GetGroupInviteRequest{
-			Uid: state.ID.ValueString(),
-		})
+	_, err := retryRead(ctx, "get group invite", r.prov.clientV2.IAM().GroupInvitesService().GetGroupInvite, &iamv2.GetGroupInviteRequest{
+		Uid: state.ID.ValueString(),
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {

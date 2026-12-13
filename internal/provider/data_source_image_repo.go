@@ -172,10 +172,8 @@ func (d *imageRepoDataSource) Read(ctx context.Context, req datasource.ReadReque
 	tflog.Info(ctx, "read imageRepo data-source request", map[string]any{"input-params": data.InputParams()})
 
 	if !data.ID.IsNull() && data.ID.ValueString() != "" {
-		repo, err := withRetry(ctx, "get repo", func(ctx context.Context) (*regv2.Repo, error) {
-			return d.prov.clientV2.Registry().ReposService().GetRepo(ctx, &regv2.GetRepoRequest{
-				Uid: data.ID.ValueString(),
-			})
+		repo, err := retryRead(ctx, "get repo", d.prov.clientV2.Registry().ReposService().GetRepo, &regv2.GetRepoRequest{
+			Uid: data.ID.ValueString(),
 		})
 		if err != nil {
 			resp.Diagnostics.Append(errorToDiagnostic(err, "failed to get repo"))
@@ -240,9 +238,7 @@ func (d *imageRepoDataSource) Read(ctx context.Context, req datasource.ReadReque
 // UID. The README was dropped from the v2beta1 Repo surface, so v2beta1 reads
 // return an empty README. Source it from v1, which still returns it.
 func (d *dataSource) repoReadme(ctx context.Context, uid string) (string, error) {
-	list, err := withRetry(ctx, "get repo readme", func(ctx context.Context) (*registry.RepoList, error) {
-		return d.prov.client.Registry().Registry().ListRepos(ctx, &registry.RepoFilter{Id: uid})
-	})
+	list, err := retryRead(ctx, "get repo readme", d.prov.client.Registry().Registry().ListRepos, &registry.RepoFilter{Id: uid})
 	if err != nil {
 		return "", err
 	}
