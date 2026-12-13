@@ -420,8 +420,10 @@ func (r *imageRepoResource) Read(ctx context.Context, req resource.ReadRequest, 
 
 	// Query for the repo to update state
 	id := state.ID.ValueString()
-	repoList, err := r.prov.client.Registry().Registry().ListRepos(ctx, &registry.RepoFilter{
-		Id: id,
+	repoList, err := withRetry(ctx, "list image repos", func(ctx context.Context) (*registry.RepoList, error) {
+		return r.prov.client.Registry().Registry().ListRepos(ctx, &registry.RepoFilter{
+			Id: id,
+		})
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list image repos"))

@@ -41,7 +41,7 @@ var retryBaseDelay = 2 * time.Second
 // These are deliberately retried here rather than added to the global dial
 // interceptor: that interceptor retries every RPC including non-idempotent
 // mutations, where re-issuing on an ambiguous Unknown/Internal is unsafe.
-// Lookup is idempotent, so scoping the wider set to this read is the safe call.
+// withRetry wraps only reads, which are idempotent.
 func isRetryable(err error) bool {
 	// Require a genuine gRPC status: status.Code maps any non-status error to
 	// codes.Unknown, which would make every plain error look retryable.

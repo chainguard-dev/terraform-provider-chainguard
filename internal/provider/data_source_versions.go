@@ -290,7 +290,9 @@ func calculate(ctx context.Context, client registry.RegistryClient, pkg string, 
 		Package: pkg,
 	}
 
-	v, err := client.GetPackageVersionMetadata(ctx, vreq)
+	v, err := withRetry(ctx, "get package version metadata", func(ctx context.Context) (*registry.PackageVersionMetadata, error) {
+		return client.GetPackageVersionMetadata(ctx, vreq)
+	})
 	if err != nil {
 		if st, ok := status.FromError(err); ok && st.Code() == codes.NotFound {
 			// At this point, the requested version stream has not been found,

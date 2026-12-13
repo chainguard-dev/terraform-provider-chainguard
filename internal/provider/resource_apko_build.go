@@ -149,10 +149,12 @@ func (r *BuildResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	// 2. Re-resolve the build config.
 	// 3. Compare the locked configurations to see if a rebuild is needed.
 	if !data.Id.IsNull() {
-		reports, err := r.prov.client.Registry().Registry().ListBuildReports(ctx, &registry.BuildReportFilter{
-			Uidp: &v1.UIDPFilter{
-				DescendantsOf: data.Id.ValueString(),
-			},
+		reports, err := withRetry(ctx, "list build reports", func(ctx context.Context) (*registry.BuildReportList, error) {
+			return r.prov.client.Registry().Registry().ListBuildReports(ctx, &registry.BuildReportFilter{
+				Uidp: &v1.UIDPFilter{
+					DescendantsOf: data.Id.ValueString(),
+				},
+			})
 		})
 		if err != nil {
 			// When it's not found it should be an empty list, not an error,
@@ -174,9 +176,11 @@ func (r *BuildResource) Read(ctx context.Context, req resource.ReadRequest, resp
 				return
 			}
 			cfg := registryconv.ToApkoProto(*cfgRaw)
-			want, err := r.prov.client.Registry().Apko().ResolveConfig(ctx, &registry.ResolveConfigRequest{
-				Config:   cfg,
-				RepoUidp: data.Repo.ValueString(),
+			want, err := withRetry(ctx, "resolve apko config", func(ctx context.Context) (*registry.ApkoConfig, error) {
+				return r.prov.client.Registry().Apko().ResolveConfig(ctx, &registry.ResolveConfigRequest{
+					Config:   cfg,
+					RepoUidp: data.Repo.ValueString(),
+				})
 			})
 			if err != nil {
 				resp.Diagnostics.Append(errorToDiagnostic(err, "failed to resolve configuration"))

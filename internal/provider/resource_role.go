@@ -162,8 +162,10 @@ func (r *roleResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 
 	// Query for the role using GetRole instead of List-by-ID.
 	roleID := state.ID.ValueString()
-	role, err := r.prov.clientV2.IAM().RolesService().GetRole(ctx, &iamv2.GetRoleRequest{
-		Uid: roleID,
+	role, err := withRetry(ctx, "get role", func(ctx context.Context) (*iamv2.Role, error) {
+		return r.prov.clientV2.IAM().RolesService().GetRole(ctx, &iamv2.GetRoleRequest{
+			Uid: roleID,
+		})
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {

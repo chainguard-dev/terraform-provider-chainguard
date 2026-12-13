@@ -168,8 +168,10 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 	tflog.Info(ctx, fmt.Sprintf("read deployment request: %s", state.ID))
 
 	// Get the deployment for the repository
-	d, err := r.prov.client.Registry().Registry().GetDeployment(ctx, &registry.GetDeploymentRequest{
-		RepoId: state.ID.ValueString(), // The repo UIDP
+	d, err := withRetry(ctx, "get deployment", func(ctx context.Context) (*registry.Deployment, error) {
+		return r.prov.client.Registry().Registry().GetDeployment(ctx, &registry.GetDeploymentRequest{
+			RepoId: state.ID.ValueString(), // The repo UIDP
+		})
 	})
 	if err != nil {
 		if state.IgnoreErrors.ValueBool() {

@@ -246,8 +246,10 @@ func (r *imageOverlayBindingResource) Read(ctx context.Context, req resource.Rea
 	}
 	tflog.Info(ctx, fmt.Sprintf("read image overlay binding request: %s", state.ID))
 
-	binding, err := r.prov.clientV2.Registry().OverlayBindingsService().GetOverlayBinding(ctx, &regv2.GetOverlayBindingRequest{
-		Uid: state.ID.ValueString(),
+	binding, err := withRetry(ctx, "get image overlay binding", func(ctx context.Context) (*regv2.OverlayBinding, error) {
+		return r.prov.clientV2.Registry().OverlayBindingsService().GetOverlayBinding(ctx, &regv2.GetOverlayBindingRequest{
+			Uid: state.ID.ValueString(),
+		})
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {

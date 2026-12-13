@@ -94,8 +94,10 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	tflog.Info(ctx, fmt.Sprintf("read group data-source request: name=%s, parent_id=%s", data.Name, data.ParentID))
 
 	if data.ID.ValueString() != "" {
-		g, err := d.prov.clientV2.IAM().GroupsService().GetGroup(ctx, &iamv2.GetGroupRequest{
-			Uid: data.ID.ValueString(),
+		g, err := withRetry(ctx, "get group", func(ctx context.Context) (*iamv2.Group, error) {
+			return d.prov.clientV2.IAM().GroupsService().GetGroup(ctx, &iamv2.GetGroupRequest{
+				Uid: data.ID.ValueString(),
+			})
 		})
 		if err != nil {
 			resp.Diagnostics.Append(errorToDiagnostic(err, "failed to get group"))
@@ -113,9 +115,11 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	if data.ParentID.ValueString() != "" && data.ParentID.ValueString() != "/" {
 		uf.ChildrenOf = data.ParentID.ValueString()
 	}
-	groups, err := d.prov.clientV2.IAM().ListGroupsAll(ctx, &iamv2.ListGroupsRequest{
-		Uidp: uf,
-		Name: data.Name.ValueString(),
+	groups, err := withRetry(ctx, "list groups", func(ctx context.Context) ([]*iamv2.Group, error) {
+		return d.prov.clientV2.IAM().ListGroupsAll(ctx, &iamv2.ListGroupsRequest{
+			Uidp: uf,
+			Name: data.Name.ValueString(),
+		})
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list groups"))

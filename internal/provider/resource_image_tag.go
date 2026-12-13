@@ -163,8 +163,10 @@ func (r *imageTagResource) Read(ctx context.Context, req resource.ReadRequest, r
 
 	// Query for the tag to update state
 	id := state.ID.ValueString()
-	tagList, err := r.prov.client.Registry().Registry().ListTags(ctx, &registry.TagFilter{
-		Id: id,
+	tagList, err := withRetry(ctx, "list image tags", func(ctx context.Context) (*registry.TagList, error) {
+		return r.prov.client.Registry().Registry().ListTags(ctx, &registry.TagFilter{
+			Id: id,
+		})
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list image tags"))

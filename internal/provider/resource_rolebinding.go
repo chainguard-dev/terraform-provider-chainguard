@@ -138,8 +138,10 @@ func (r *rolebindingResource) Read(ctx context.Context, req resource.ReadRequest
 
 	// Query for the role binding using GetRoleBinding instead of List-by-ID.
 	rbID := state.ID.ValueString()
-	binding, err := r.prov.clientV2.IAM().RoleBindingsService().GetRoleBinding(ctx, &iamv2.GetRoleBindingRequest{
-		Uid: rbID,
+	binding, err := withRetry(ctx, "get rolebinding", func(ctx context.Context) (*iamv2.RoleBinding, error) {
+		return r.prov.clientV2.IAM().RoleBindingsService().GetRoleBinding(ctx, &iamv2.GetRoleBindingRequest{
+			Uid: rbID,
+		})
 	})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
