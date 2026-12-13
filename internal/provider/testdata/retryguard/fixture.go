@@ -10,7 +10,8 @@ package retryguard
 import (
 	"context"
 	"net/http"
-	_ "unsafe" // want "imports unsafe"
+	_ "reflect" // want "imports reflect"
+	_ "unsafe"  // want "imports unsafe"
 
 	iamv2 "chainguard.dev/sdk/proto/chainguard/platform/iam/v2beta1"
 	"google.golang.org/grpc"
@@ -246,4 +247,30 @@ type replacedReader struct{ base }
 
 func (r *replacedReader) Read(ctx context.Context) {
 	_ = swappedReader(ctx, r.c.RolesService()) // want "function value"
+}
+
+type parenSwap struct{ base }
+
+func (r *parenSwap) Read(ctx context.Context) {
+	getRoleParenSwapped(ctx, r.c.RolesService())
+}
+
+func getRoleParenSwapped(ctx context.Context, roles iamv2.RolesServiceClient) {
+	(roles) = writingRoles{roles}
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+var parenReader = newSafeReader()
+
+func init() {
+	(parenReader) = func(ctx context.Context, roles iamv2.RolesServiceClient) error {
+		_, err := roles.GetRole(ctx, getRoleReq)
+		return err
+	}
+}
+
+type parenReplacedReader struct{ base }
+
+func (r *parenReplacedReader) Read(ctx context.Context) {
+	_ = parenReader(ctx, r.c.RolesService()) // want "function value"
 }

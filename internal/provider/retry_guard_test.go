@@ -9,11 +9,13 @@ import (
 	"cmp"
 	"fmt"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -69,6 +71,31 @@ func TestRetryBoundaryFixture(t *testing.T) {
 			t.Errorf("%s: no finding, want one containing %q", key, text)
 		}
 	}
+}
+
+// TestImportPathSpellings checks importPath on spellings gofmt would rewrite
+// in a fixture file.
+func TestImportPathSpellings(t *testing.T) {
+	src := "package p\n\nimport (\n\t_ `unsafe`\n\t_ \"\\u0072eflect\"\n\t_ \"fmt\"\n)\n"
+	f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, parser.ImportsOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"unsafe", "reflect", "fmt"} {
+		if got, ok := importPath(f.Imports[i]); !ok || got != want {
+			t.Errorf("importPath(%s) = %q, %v; want %q", f.Imports[i].Path.Value, got, ok, want)
+		}
+	}
+}
+
+// importPath decodes an import's path literal, which Go accepts in raw and
+// escaped spellings of the same path.
+func importPath(imp *ast.ImportSpec) (string, bool) {
+	p, err := strconv.Unquote(imp.Path.Value)
+	if err != nil {
+		return imp.Path.Value, false
+	}
+	return p, true
 }
 
 func lineKey(p token.Position) string {
@@ -140,6 +167,11 @@ type retryGuard struct {
 //
 // The package may not import unsafe or reflect, or use go:linkname: each can
 // change a value or a call target without an assignment the guard indexes.
+//
+// The walk doesn't follow a method that a reviewed package calls on a value
+// it is given, such as a MarshalJSON that encoding/json calls. A read made
+// there would go unretried. The rules that keep a retry from repeating a write
+// don't depend on the walk.
 func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	g := &retryGuard{
 		pkg:          pkg,
@@ -170,7 +202,7 @@ func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 
 	for _, f := range pkg.Syntax {
 		for _, imp := range f.Imports {
-			if p := strings.Trim(imp.Path.Value, `"`); p == "unsafe" || p == "reflect" {
+			if p, ok := importPath(imp); !ok || p == "unsafe" || p == "reflect" {
 				g.report(imp, "%s imports %s, which can change values the guard can't see", filepath.Base(pkg.Fset.Position(f.Pos()).Filename), p)
 			}
 		}
@@ -358,7 +390,8 @@ func (g *retryGuard) assign(lhs, value ast.Expr) {
 		g.fieldValues[v] = append(g.fieldValues[v], value)
 		return
 	}
-	id, ok := lhs.(*ast.Ident)
+	// Go assigns through parentheses: (x) = y sets x.
+	id, ok := ast.Unparen(lhs).(*ast.Ident)
 	if !ok {
 		return
 	}
