@@ -96,48 +96,65 @@ type retryFinding struct {
 	msg string
 }
 
+type paramPos struct {
+	fn *types.Func
+	i  int
+}
+
 type retryGuard struct {
-	pkg       *packages.Package
-	retryRead *types.Func
-	withRetry map[*types.Func]bool
-	decls     map[*types.Func]*ast.FuncDecl
-	callees   map[*ast.Ident]bool
-	rpcArgs   map[*ast.Ident]bool
-	assigns   map[*types.Var][]ast.Expr
-	params    map[*types.Var]bool
-	visited   map[*types.Func]bool
-	findings  map[retryFinding]bool
-	reads     int
+	pkg          *packages.Package
+	retryRead    *types.Func
+	withRetry    map[*types.Func]bool
+	decls        map[*types.Func]*ast.FuncDecl
+	callees      map[*ast.Ident]bool
+	rpcArgs      map[*ast.Ident]bool
+	assigns      map[*types.Var][]ast.Expr
+	params       map[*types.Var]bool
+	paramOf      map[*types.Var]paramPos
+	callSites    map[*types.Func][]*ast.CallExpr
+	funcValues   map[*types.Func]bool
+	fieldValues  map[*types.Var][]ast.Expr
+	addrTaken    map[*types.Var]bool
+	trusting     map[types.Object]bool
+	valuesWalked map[*types.Var]bool
+	visited      map[*types.Func]bool
+	findings     map[retryFinding]bool
+	reads        int
 }
 
 // checkRetryBoundary reports every place in pkg that breaks the boundary
 // retryRead relies on, and counts its calls.
 //
 // retryRead is the only function that may refer to withRetry. Every reference
-// to retryRead, anywhere in the package, must be a direct call, and its rpc
-// argument must be a read method of a Chainguard SDK client. That method is
-// all a retry can repeat.
+// to retryRead, anywhere in the package, must be a direct call. Its rpc
+// argument must be a read method of a Chainguard SDK client, taken from a
+// client that trustedClient traces to an SDK constructor. That method is all a
+// retry can repeat.
 //
 // Every Read method, and every function of pkg it can reach, must make its SDK
 // calls through retryRead. The guard follows static calls into pkg, and visits
 // any function of pkg used as a value, since it may run later. On those paths
-// it rejects any call it can't classify: a call through a function value other
-// than one returned by a call into pkg, and a call into a package outside
-// reviewedPackages.
-//
-// The guard trusts that a value of an SDK client interface type is the SDK's
-// own client.
+// it rejects any call it can't classify: a call into a package outside
+// reviewedPackages, and a call through a function value, unless every value
+// assigned to it is a call into pkg, which the guard then walks.
 func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	g := &retryGuard{
-		pkg:       pkg,
-		withRetry: map[*types.Func]bool{},
-		decls:     map[*types.Func]*ast.FuncDecl{},
-		callees:   map[*ast.Ident]bool{},
-		rpcArgs:   map[*ast.Ident]bool{},
-		assigns:   map[*types.Var][]ast.Expr{},
-		params:    map[*types.Var]bool{},
-		visited:   map[*types.Func]bool{},
-		findings:  map[retryFinding]bool{},
+		pkg:          pkg,
+		withRetry:    map[*types.Func]bool{},
+		decls:        map[*types.Func]*ast.FuncDecl{},
+		callees:      map[*ast.Ident]bool{},
+		rpcArgs:      map[*ast.Ident]bool{},
+		assigns:      map[*types.Var][]ast.Expr{},
+		params:       map[*types.Var]bool{},
+		paramOf:      map[*types.Var]paramPos{},
+		callSites:    map[*types.Func][]*ast.CallExpr{},
+		funcValues:   map[*types.Func]bool{},
+		fieldValues:  map[*types.Var][]ast.Expr{},
+		addrTaken:    map[*types.Var]bool{},
+		trusting:     map[types.Object]bool{},
+		valuesWalked: map[*types.Var]bool{},
+		visited:      map[*types.Func]bool{},
+		findings:     map[retryFinding]bool{},
 	}
 	scope := pkg.Types.Scope()
 	g.retryRead, _ = scope.Lookup("retryRead").(*types.Func)
@@ -174,16 +191,33 @@ func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	return findings, g.reads
 }
 
-// index records each function declaration, the identifier each call names,
-// the rpc argument of each retryRead call, each parameter, and every value
-// assigned to each variable.
+// index records, across the package: each function declaration and the
+// position of its parameters; each call of a function of pkg; each identifier
+// a call names, and each function of pkg used other than as a callee; the rpc
+// argument of each retryRead call; every value assigned to each variable and
+// struct field; and each field whose address is taken.
 func (g *retryGuard) index() {
 	info := g.pkg.TypesInfo
 	for _, f := range g.pkg.Syntax {
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
-				if fn, ok := info.Defs[fd.Name].(*types.Func); ok {
-					g.decls[fn] = fd
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			fn, ok := info.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			if fd.Body != nil {
+				g.decls[fn] = fd
+			}
+			i := 0
+			for _, field := range fd.Type.Params.List {
+				for _, id := range field.Names {
+					if v, ok := info.Defs[id].(*types.Var); ok {
+						g.paramOf[v] = paramPos{fn, i}
+					}
+					i++
 				}
 			}
 		}
@@ -193,10 +227,17 @@ func (g *retryGuard) index() {
 				if id := calleeIdent(n.Fun); id != nil {
 					g.callees[id] = true
 				}
+				if fn, ok := typeutil.Callee(info, n).(*types.Func); ok && fn.Pkg() == g.pkg.Types {
+					g.callSites[fn.Origin()] = append(g.callSites[fn.Origin()], n)
+				}
 				if g.isRetryReadCall(n) && len(n.Args) > 2 {
 					if sel, ok := ast.Unparen(n.Args[2]).(*ast.SelectorExpr); ok {
 						g.rpcArgs[sel.Sel] = true
 					}
+				}
+			case *ast.Ident:
+				if fn := g.funcOf(n); fn != nil && fn.Pkg() == g.pkg.Types && !g.callees[n] {
+					g.funcValues[fn] = true
 				}
 			case *ast.FuncType:
 				for _, field := range n.Params.List {
@@ -214,10 +255,52 @@ func (g *retryGuard) index() {
 				for i, id := range n.Names {
 					g.assign(id, valueFor(n.Values, i))
 				}
+			case *ast.CompositeLit:
+				g.compositeFields(n)
+			case *ast.UnaryExpr:
+				if v := g.fieldOf(n.X); v != nil && n.Op == token.AND {
+					g.addrTaken[v] = true
+				}
 			}
 			return true
 		})
 	}
+}
+
+// compositeFields records the values a struct literal gives its fields.
+func (g *retryGuard) compositeFields(lit *ast.CompositeLit) {
+	tv, ok := g.pkg.TypesInfo.Types[lit]
+	if !ok {
+		return
+	}
+	st, ok := tv.Type.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i, elt := range lit.Elts {
+		if kv, ok := elt.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok {
+				if v, ok := g.pkg.TypesInfo.Uses[id].(*types.Var); ok && v.IsField() {
+					g.fieldValues[v] = append(g.fieldValues[v], kv.Value)
+				}
+			}
+		} else if i < st.NumFields() {
+			g.fieldValues[st.Field(i)] = append(g.fieldValues[st.Field(i)], elt)
+		}
+	}
+}
+
+// fieldOf returns the struct field that e selects, if any.
+func (g *retryGuard) fieldOf(e ast.Expr) *types.Var {
+	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+	if !ok {
+		return nil
+	}
+	if s := g.pkg.TypesInfo.Selections[sel]; s != nil && s.Kind() == types.FieldVal {
+		v, _ := s.Obj().(*types.Var)
+		return v
+	}
+	return nil
 }
 
 // valueFor returns the expression that supplies the i'th assigned value. A
@@ -235,6 +318,10 @@ func valueFor(values []ast.Expr, i int) ast.Expr {
 }
 
 func (g *retryGuard) assign(lhs, value ast.Expr) {
+	if v := g.fieldOf(lhs); v != nil {
+		g.fieldValues[v] = append(g.fieldValues[v], value)
+		return
+	}
 	id, ok := lhs.(*ast.Ident)
 	if !ok {
 		return
@@ -268,25 +355,127 @@ func (g *retryGuard) checkRetryRefs(d ast.Decl, name string, owner *types.Func) 
 				break
 			}
 			g.reads++
-			if len(n.Args) < 3 || !g.isSDKReadMethodValue(n.Args[2]) {
+			var client ast.Expr
+			if len(n.Args) > 2 {
+				client = g.sdkReadMethodClient(n.Args[2])
+			}
+			switch {
+			case client == nil:
 				g.report(n, "%s passes retryRead an rpc that isn't an SDK read method", name)
+			case !g.trustedClient(client):
+				g.report(n, "%s passes retryRead a method of a client that no SDK constructor made", name)
 			}
 		}
 		return true
 	})
 }
 
-func (g *retryGuard) isSDKReadMethodValue(e ast.Expr) bool {
+// trustedClient reports whether e evaluates to a client that an SDK
+// constructor made, so that its methods dispatch to the SDK's gRPC client: a
+// chain of SDK client accessors such as IAM() rooted at a trusted field or a
+// trusted parameter.
+func (g *retryGuard) trustedClient(e ast.Expr) bool {
+	info := g.pkg.TypesInfo
+	switch e := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		fn, ok := typeutil.Callee(info, e).(*types.Func)
+		sel, isSel := ast.Unparen(e.Fun).(*ast.SelectorExpr)
+		return ok && isSel && len(e.Args) == 0 && isSDKAccessor(fn) && g.trustedClient(sel.X)
+	case *ast.SelectorExpr:
+		v := g.fieldOf(e)
+		return v != nil && g.trustedField(v)
+	case *ast.Ident:
+		v, ok := info.Uses[e].(*types.Var)
+		return ok && g.trustedParam(v)
+	}
+	return false
+}
+
+// trustedField reports whether every value the package gives the unexported
+// field v is nil or an SDK constructor's result, and nothing takes its address.
+// Code outside the package can't set an unexported field.
+func (g *retryGuard) trustedField(v *types.Var) bool {
+	if v.Exported() || g.addrTaken[v] || g.trusting[v] {
+		return false
+	}
+	g.trusting[v] = true
+	defer delete(g.trusting, v)
+	for _, e := range g.fieldValues[v] {
+		if !g.constructed(e) {
+			return false
+		}
+	}
+	return true
+}
+
+// constructed reports whether e is nil, a call of a package-level function of
+// the SDK's proto packages such as clientsv2.NewClients, or a local variable
+// every value of which is one of those.
+func (g *retryGuard) constructed(e ast.Expr) bool {
+	info := g.pkg.TypesInfo
+	switch e := ast.Unparen(e).(type) {
+	case *ast.CallExpr:
+		fn, ok := typeutil.Callee(info, e).(*types.Func)
+		return ok && fn.Signature().Recv() == nil && fn.Pkg() != nil && strings.HasPrefix(fn.Pkg().Path(), sdkProtoPrefix)
+	case *ast.Ident:
+		switch obj := info.Uses[e].(type) {
+		case *types.Nil:
+			return true
+		case *types.Var:
+			values := g.assigns[obj]
+			if obj.IsField() || g.params[obj] || len(values) == 0 || g.trusting[obj] {
+				return false
+			}
+			g.trusting[obj] = true
+			defer delete(g.trusting, obj)
+			for _, v := range values {
+				if !g.constructed(v) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// trustedParam reports whether v is a parameter of a function of pkg that is
+// never reassigned, the function is only ever called directly, and every call
+// passes a trusted client for it.
+func (g *retryGuard) trustedParam(v *types.Var) bool {
+	pos, ok := g.paramOf[v]
+	if !ok || len(g.assigns[v]) > 0 || g.funcValues[pos.fn] || g.trusting[v] {
+		return false
+	}
+	sites := g.callSites[pos.fn]
+	if len(sites) == 0 {
+		return false
+	}
+	g.trusting[v] = true
+	defer delete(g.trusting, v)
+	for _, c := range sites {
+		if pos.i >= len(c.Args) || !g.trustedClient(c.Args[pos.i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sdkReadMethodClient returns the client expression of e when e is a method
+// value of an SDK client's read method, and nil otherwise.
+func (g *retryGuard) sdkReadMethodClient(e ast.Expr) ast.Expr {
 	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
 	if !ok {
-		return false
+		return nil
 	}
 	s := g.pkg.TypesInfo.Selections[sel]
 	if s == nil || s.Kind() != types.MethodVal {
-		return false
+		return nil
 	}
-	fn, ok := s.Obj().(*types.Func)
-	return ok && isSDKClientRPC(fn) && isReadRPC(fn.Name())
+	if fn, ok := s.Obj().(*types.Func); ok && isSDKClientRPC(fn) && isReadRPC(fn.Name()) {
+		return sel.X
+	}
+	return nil
 }
 
 func (g *retryGuard) visit(fn *types.Func) {
@@ -349,7 +538,7 @@ func (g *retryGuard) classify(c *ast.CallExpr, name string) {
 			g.report(c, "%s calls %s, which the guard can't classify", name, callee.FullName())
 		}
 	case *types.Var:
-		if !g.fromLocalCalls(callee) {
+		if !g.fromLocalCalls(callee, name) {
 			g.report(c, "%s calls a function value, which the guard can't classify", name)
 		}
 	default:
@@ -376,10 +565,11 @@ func (g *retryGuard) visitLocal(n ast.Node, fn *types.Func, name string) {
 	}
 }
 
-// fromLocalCalls reports whether v is a local variable whose every value comes
-// from a static call into pkg. The guard walks that function, and with it the
-// body of any closure it returns and any function of pkg it refers to.
-func (g *retryGuard) fromLocalCalls(v *types.Var) bool {
+// fromLocalCalls reports whether every value assigned to the variable v,
+// local or package-level, is a static call into pkg. It walks each of those
+// calls, wherever it is written. That covers the called function, any closure
+// it returns, any function of pkg it refers to, and the call's arguments.
+func (g *retryGuard) fromLocalCalls(v *types.Var, name string) bool {
 	values := g.assigns[v]
 	if len(values) == 0 || v.IsField() || g.params[v] {
 		return false
@@ -392,6 +582,12 @@ func (g *retryGuard) fromLocalCalls(v *types.Var) bool {
 		fn, ok := typeutil.Callee(g.pkg.TypesInfo, c).(*types.Func)
 		if !ok || fn.Pkg() != g.pkg.Types {
 			return false
+		}
+	}
+	if !g.valuesWalked[v] {
+		g.valuesWalked[v] = true
+		for _, e := range values {
+			g.walk(e, name)
 		}
 	}
 	return true
@@ -414,10 +610,19 @@ func (g *retryGuard) reviewed(fn *types.Func) bool {
 			// A method of a generated message, such as GetUid.
 			return true
 		default:
-			return returnsOnlySDKClients(fn)
+			return isSDKAccessor(fn)
 		}
 	}
 	return reviewedPackages[path]
+}
+
+// isSDKAccessor reports whether fn is a method of an SDK client interface that
+// takes nothing and returns only SDK client interfaces, such as IAM().
+func isSDKAccessor(fn *types.Func) bool {
+	recv := fn.Signature().Recv()
+	return recv != nil && types.IsInterface(recv.Type()) && fn.Pkg() != nil &&
+		strings.HasPrefix(fn.Pkg().Path(), sdkProtoPrefix) &&
+		fn.Signature().Params().Len() == 0 && returnsOnlySDKClients(fn)
 }
 
 const sdkProtoPrefix = "chainguard.dev/sdk/proto/"

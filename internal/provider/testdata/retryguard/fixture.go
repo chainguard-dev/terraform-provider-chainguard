@@ -37,6 +37,8 @@ var (
 
 type base struct{ c iamv2.Clients }
 
+func (b *base) setup(conn *grpc.ClientConn) { b.c = iamv2.NewClientsFromConnection(conn) }
+
 func lock() func() { return func() {} }
 
 type wrapped struct{ base }
@@ -141,4 +143,62 @@ type unknownCall struct{ base }
 
 func (r *unknownCall) Read(ctx context.Context) {
 	_, _ = http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test", nil) // want "can't classify"
+}
+
+type helperParam struct{ base }
+
+func (r *helperParam) Read(ctx context.Context) {
+	getRoleVia(ctx, r.c.RolesService())
+}
+
+func getRoleVia(ctx context.Context, roles iamv2.RolesServiceClient) {
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq)
+}
+
+// writingRoles passes as an iamv2.RolesServiceClient, but its GetRole writes.
+type writingRoles struct{ iamv2.RolesServiceClient }
+
+func (w writingRoles) GetRole(ctx context.Context, _ *iamv2.GetRoleRequest, _ ...grpc.CallOption) (*iamv2.Role, error) {
+	return w.UpdateRole(ctx, updateRoleReq)
+}
+
+type sdkTypedWrapper struct{ base }
+
+func (r *sdkTypedWrapper) Read(ctx context.Context) {
+	roles := iamv2.RolesServiceClient(writingRoles{r.c.RolesService()})
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type untrustedParam struct{ base }
+
+func (r *untrustedParam) Read(ctx context.Context) {
+	getRoleFrom(ctx, writingRoles{r.c.RolesService()})
+}
+
+func getRoleFrom(ctx context.Context, roles iamv2.RolesServiceClient) {
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type fakeClients struct{ iamv2.Clients }
+
+type injected struct{ c iamv2.Clients }
+
+func (r *injected) setup() { r.c = fakeClients{} }
+
+func (r *injected) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", r.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+var readRole = newRawRoleReader()
+
+func newRawRoleReader() func(context.Context, iamv2.RolesServiceClient) (*iamv2.Role, error) {
+	return func(ctx context.Context, roles iamv2.RolesServiceClient) (*iamv2.Role, error) {
+		return roles.GetRole(ctx, getRoleReq) // want "directly"
+	}
+}
+
+type packageReader struct{ base }
+
+func (r *packageReader) Read(ctx context.Context) {
+	_, _ = readRole(ctx, r.c.RolesService())
 }

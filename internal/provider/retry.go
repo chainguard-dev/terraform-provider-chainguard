@@ -79,9 +79,9 @@ func withRetry[T any](ctx context.Context, operation string, fn func(context.Con
 
 // retryRead calls rpc with req through withRetry.
 //
-// It is the only caller of withRetry outside tests, and rpc must be a read
-// method of a Chainguard SDK client, such as GetRole. TestRetryBoundary
-// enforces both. Accepting a closure would let a retry replay a write after
+// It is the only caller of withRetry outside tests. rpc must be a read method,
+// such as GetRole, of a Chainguard SDK client that an SDK constructor made.
+// TestRetryBoundary enforces both. Accepting a closure would let a retry replay a write after
 // an ambiguous error.
 func retryRead[Req, Resp any](ctx context.Context, operation string, rpc func(context.Context, Req, ...grpc.CallOption) (Resp, error), req Req) (Resp, error) {
 	return withRetry(ctx, operation, func(ctx context.Context) (Resp, error) {
