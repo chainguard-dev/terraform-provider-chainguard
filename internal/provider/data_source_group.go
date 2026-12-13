@@ -115,11 +115,9 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	if data.ParentID.ValueString() != "" && data.ParentID.ValueString() != "/" {
 		uf.ChildrenOf = data.ParentID.ValueString()
 	}
-	groups, err := withRetry(ctx, "list groups", func(ctx context.Context) ([]*iamv2.Group, error) {
-		return d.prov.clientV2.IAM().ListGroupsAll(ctx, &iamv2.ListGroupsRequest{
-			Uidp: uf,
-			Name: data.Name.ValueString(),
-		})
+	groups, err := listGroups(ctx, d.prov.clientV2.IAM(), &iamv2.ListGroupsRequest{
+		Uidp: uf,
+		Name: data.Name.ValueString(),
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list groups"))

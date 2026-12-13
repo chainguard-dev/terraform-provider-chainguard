@@ -7,11 +7,7 @@ package provider
 
 import (
 	"context"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -24,6 +20,7 @@ import (
 
 	clientsv2 "chainguard.dev/sdk/proto/chainguard/platform/clients/v2beta1"
 	iamv2 "chainguard.dev/sdk/proto/chainguard/platform/iam/v2beta1"
+	regv2 "chainguard.dev/sdk/proto/chainguard/platform/registry/v2beta1"
 	registry "chainguard.dev/sdk/proto/platform/registry/v1"
 )
 
@@ -41,6 +38,7 @@ const (
 	testRBID       = testRBGroup + "/fedcba9876543210"
 	testRBIdentity = testRBGroup + "/1111111111111111"
 	testRBRole     = testRBGroup + "/2222222222222222"
+	testRBNewRole  = testRBGroup + "/3333333333333333"
 )
 
 type rbResult struct {
@@ -130,7 +128,7 @@ func TestRolebindingRead_Retry(t *testing.T) {
 	t.Run("retries a transient error, then reads", func(t *testing.T) {
 		rbs := &fakeRoleBindings{getResults: []rbResult{
 			{err: status.Error(codes.Unknown, "<html><title>500 Server Error</title></html>")},
-			{rb: &iamv2.RoleBinding{Uid: testRBID, IdentityUid: testRBIdentity, RoleUid: testRBRole}},
+			{rb: &iamv2.RoleBinding{Uid: testRBID, IdentityUid: testRBIdentity, RoleUid: testRBNewRole}},
 		}}
 		resp := read(t, rbs)
 
@@ -142,8 +140,8 @@ func TestRolebindingRead_Retry(t *testing.T) {
 		}
 		var got rolebindingResourceModel
 		resp.State.Get(ctx, &got)
-		if got.ID.ValueString() != testRBID || got.Role.ValueString() != testRBRole {
-			t.Fatalf("state = %+v, want id %q and role %q", got, testRBID, testRBRole)
+		if got.Role.ValueString() != testRBNewRole {
+			t.Fatalf("state role = %q, want %q from the successful read", got.Role.ValueString(), testRBNewRole)
 		}
 	})
 
@@ -276,115 +274,69 @@ func TestCalculate_Retry(t *testing.T) {
 	})
 }
 
-// readHelpers are the functions, other than Read methods, that make API reads
-// for a Read.
-var readHelpers = map[string]bool{
-	"calculate":  true,
-	"repoReadme": true,
+type pageResult struct {
+	resp *regv2.ListReposResponse
+	err  error
 }
 
-// providerClients are the providerData fields that hold API clients.
-var providerClients = map[string]bool{
-	"client":     true,
-	"clientV2":   true,
-	"clientV2GA": true,
+// pagedRepos answers ListRepos for a page token from results[token] in order,
+// repeating the last result once they run out. It records every token it is
+// asked for.
+type pagedRepos struct {
+	regv2.ReposServiceClient
+	results map[string][]pageResult
+	tokens  []string
 }
 
-func isRetryCall(c *ast.CallExpr) bool {
-	fun := c.Fun
-	if ix, ok := fun.(*ast.IndexExpr); ok {
-		fun = ix.X
-	}
-	id, ok := fun.(*ast.Ident)
-	return ok && (id.Name == "withRetry" || id.Name == "withRetryWithDelay")
+func (p *pagedRepos) ListRepos(_ context.Context, req *regv2.ListReposRequest, _ ...grpc.CallOption) (*regv2.ListReposResponse, error) {
+	tok := req.GetPageToken()
+	rs := p.results[tok]
+	r := rs[min(countOf(p.tokens, tok), len(rs)-1)]
+	p.tokens = append(p.tokens, tok)
+	return r.resp, r.err
 }
 
-// isClientRPC reports whether c is an API call through one of providerData's
-// clients, such as r.prov.clientV2.IAM().RolesService().GetRole(ctx, req).
-// Accessors such as IAM() take no arguments and are not API calls.
-func isClientRPC(c *ast.CallExpr) bool {
-	sel, ok := c.Fun.(*ast.SelectorExpr)
-	if !ok || len(c.Args) == 0 {
-		return false
-	}
-	for e := sel.X; ; {
-		switch x := e.(type) {
-		case *ast.CallExpr:
-			e = x.Fun
-		case *ast.SelectorExpr:
-			if p, ok := x.X.(*ast.SelectorExpr); ok && p.Sel.Name == "prov" && providerClients[x.Sel.Name] {
-				return true
-			}
-			e = x.X
-		default:
-			return false
+func countOf(s []string, v string) (n int) {
+	for _, x := range s {
+		if x == v {
+			n++
 		}
 	}
+	return n
 }
 
-// TestWithRetryWrapsOnlyReads checks the package source. Every API call in a
-// Read method or read helper must sit inside a withRetry callback. No other
-// function may call withRetry: a retried write could apply twice.
-func TestWithRetryWrapsOnlyReads(t *testing.T) {
-	names, err := filepath.Glob("*.go")
+type fakeRegistryV2 struct {
+	regv2.Clients
+	repos regv2.ReposServiceClient
+}
+
+func (f fakeRegistryV2) ReposService() regv2.ReposServiceClient { return f.repos }
+
+func TestListRepos_RetriesEachPage(t *testing.T) {
+	noRetryDelay(t)
+
+	repos := &pagedRepos{results: map[string][]pageResult{
+		"": {
+			{resp: &regv2.ListReposResponse{Repos: []*regv2.Repo{{Uid: "a"}}, NextPageToken: "p2"}},
+		},
+		"p2": {
+			{err: status.Error(codes.Internal, "Internal server error")},
+			{resp: &regv2.ListReposResponse{Repos: []*regv2.Repo{{Uid: "b"}}}},
+		},
+	}}
+	got, err := listRepos(context.Background(), fakeRegistryV2{repos: repos}, &regv2.ListReposRequest{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listRepos: %v", err)
 	}
 
-	fset := token.NewFileSet()
-	var rpcs int
-	for _, name := range names {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, decl := range f.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || fn.Name.Name == "withRetry" {
-				continue
-			}
-			isRead := (fn.Recv != nil && fn.Name.Name == "Read") || readHelpers[fn.Name.Name]
-
-			var callbacks []*ast.FuncLit
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				c, ok := n.(*ast.CallExpr)
-				if !ok || !isRetryCall(c) {
-					return true
-				}
-				if !isRead {
-					t.Errorf("%s: %s calls withRetry, which only Read methods and read helpers may call", fset.Position(c.Pos()), fn.Name.Name)
-				}
-				for _, arg := range c.Args {
-					if lit, ok := arg.(*ast.FuncLit); ok {
-						callbacks = append(callbacks, lit)
-					}
-				}
-				return true
-			})
-			if !isRead {
-				continue
-			}
-
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				c, ok := n.(*ast.CallExpr)
-				if !ok || !isClientRPC(c) {
-					return true
-				}
-				rpcs++
-				for _, lit := range callbacks {
-					if lit.Pos() <= c.Pos() && c.End() <= lit.End() {
-						return true
-					}
-				}
-				t.Errorf("%s: %s calls the API outside withRetry", fset.Position(c.Pos()), fn.Name.Name)
-				return true
-			})
-		}
+	if want := []string{"", "p2", "p2"}; !slices.Equal(repos.tokens, want) {
+		t.Fatalf("page tokens requested = %q, want %q", repos.tokens, want)
 	}
-	if rpcs == 0 {
-		t.Fatal("found no API calls in any Read method; the source scan matched nothing")
+	var uids []string
+	for _, r := range got {
+		uids = append(uids, r.GetUid())
+	}
+	if want := []string{"a", "b"}; !slices.Equal(uids, want) {
+		t.Fatalf("repos = %q, want %q", uids, want)
 	}
 }

@@ -157,11 +157,9 @@ func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	if v := data.Parent.ValueString(); v != "" && v != "/" {
 		uf.ChildrenOf = v
 	}
-	roles, err := withRetry(ctx, "list roles", func(ctx context.Context) ([]*iamv2.Role, error) {
-		return d.prov.clientV2.IAM().ListRolesAll(ctx, &iamv2.ListRolesRequest{
-			Uidp: uf,
-			Name: data.Name.ValueString(),
-		})
+	roles, err := listRoles(ctx, d.prov.clientV2.IAM(), &iamv2.ListRolesRequest{
+		Uidp: uf,
+		Name: data.Name.ValueString(),
 	})
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list roles"))
