@@ -137,6 +137,9 @@ type retryGuard struct {
 // it rejects any call it can't classify: a call into a package outside
 // reviewedPackages, and a call through a function value, unless every value
 // assigned to it is a call into pkg, which the guard then walks.
+//
+// The package may not import unsafe or reflect, or use go:linkname: each can
+// change a value or a call target without an assignment the guard indexes.
 func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	g := &retryGuard{
 		pkg:          pkg,
@@ -166,6 +169,18 @@ func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	g.index()
 
 	for _, f := range pkg.Syntax {
+		for _, imp := range f.Imports {
+			if p := strings.Trim(imp.Path.Value, `"`); p == "unsafe" || p == "reflect" {
+				g.report(imp, "%s imports %s, which can change values the guard can't see", filepath.Base(pkg.Fset.Position(f.Pos()).Filename), p)
+			}
+		}
+		for _, cg := range f.Comments {
+			for _, c := range cg.List {
+				if strings.HasPrefix(c.Text, "//go:linkname") {
+					g.report(c, "go:linkname can bind a function the guard can't see")
+				}
+			}
+		}
 		for _, d := range f.Decls {
 			name, owner := "package scope", (*types.Func)(nil)
 			if fd, ok := d.(*ast.FuncDecl); ok {
@@ -255,17 +270,38 @@ func (g *retryGuard) index() {
 				for i, id := range n.Names {
 					g.assign(id, valueFor(n.Values, i))
 				}
+			case *ast.RangeStmt:
+				// A range clause that assigns to existing variables or fields
+				// gives them values the guard can't establish.
+				if n.Tok == token.ASSIGN {
+					for _, e := range []ast.Expr{n.Key, n.Value} {
+						if e != nil {
+							g.assign(e, unknownValue)
+						}
+					}
+				}
 			case *ast.CompositeLit:
 				g.compositeFields(n)
 			case *ast.UnaryExpr:
-				if v := g.fieldOf(n.X); v != nil && n.Op == token.AND {
+				if n.Op != token.AND {
+					break
+				}
+				if v := g.fieldOf(n.X); v != nil {
 					g.addrTaken[v] = true
+				} else if id, ok := ast.Unparen(n.X).(*ast.Ident); ok {
+					if v, ok := info.Uses[id].(*types.Var); ok {
+						g.addrTaken[v] = true
+					}
 				}
 			}
 			return true
 		})
 	}
 }
+
+// unknownValue stands for an assigned value the guard can't establish. It is
+// neither a call nor nil, so nothing assigned it can be trusted.
+var unknownValue ast.Expr = &ast.BadExpr{}
 
 // compositeFields records the values a struct literal gives its fields.
 func (g *retryGuard) compositeFields(lit *ast.CompositeLit) {
@@ -409,8 +445,8 @@ func (g *retryGuard) trustedField(v *types.Var) bool {
 }
 
 // constructed reports whether e is nil, a call of a package-level function of
-// the SDK's proto packages such as clientsv2.NewClients, or a local variable
-// every value of which is one of those.
+// the SDK's proto packages such as clientsv2.NewClients, or a variable whose
+// address is never taken and every value of which is one of those.
 func (g *retryGuard) constructed(e ast.Expr) bool {
 	info := g.pkg.TypesInfo
 	switch e := ast.Unparen(e).(type) {
@@ -423,7 +459,7 @@ func (g *retryGuard) constructed(e ast.Expr) bool {
 			return true
 		case *types.Var:
 			values := g.assigns[obj]
-			if obj.IsField() || g.params[obj] || len(values) == 0 || g.trusting[obj] {
+			if obj.IsField() || g.params[obj] || g.addrTaken[obj] || len(values) == 0 || g.trusting[obj] {
 				return false
 			}
 			g.trusting[obj] = true
@@ -440,11 +476,11 @@ func (g *retryGuard) constructed(e ast.Expr) bool {
 }
 
 // trustedParam reports whether v is a parameter of a function of pkg that is
-// never reassigned, the function is only ever called directly, and every call
-// passes a trusted client for it.
+// never reassigned and never has its address taken, the function is only ever
+// called directly, and every call passes a trusted client for it.
 func (g *retryGuard) trustedParam(v *types.Var) bool {
 	pos, ok := g.paramOf[v]
-	if !ok || len(g.assigns[v]) > 0 || g.funcValues[pos.fn] || g.trusting[v] {
+	if !ok || len(g.assigns[v]) > 0 || g.addrTaken[v] || g.funcValues[pos.fn] || g.trusting[v] {
 		return false
 	}
 	sites := g.callSites[pos.fn]
@@ -566,12 +602,13 @@ func (g *retryGuard) visitLocal(n ast.Node, fn *types.Func, name string) {
 }
 
 // fromLocalCalls reports whether every value assigned to the variable v,
-// local or package-level, is a static call into pkg. It walks each of those
+// local or package-level, is a static call into pkg, and nothing takes v's
+// address, which would allow a store the guard can't see. It walks each of those
 // calls, wherever it is written. That covers the called function, any closure
 // it returns, any function of pkg it refers to, and the call's arguments.
 func (g *retryGuard) fromLocalCalls(v *types.Var, name string) bool {
 	values := g.assigns[v]
-	if len(values) == 0 || v.IsField() || g.params[v] {
+	if len(values) == 0 || v.IsField() || g.params[v] || g.addrTaken[v] {
 		return false
 	}
 	for _, e := range values {

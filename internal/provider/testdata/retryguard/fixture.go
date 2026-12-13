@@ -10,6 +10,7 @@ package retryguard
 import (
 	"context"
 	"net/http"
+	_ "unsafe" // want "imports unsafe"
 
 	iamv2 "chainguard.dev/sdk/proto/chainguard/platform/iam/v2beta1"
 	"google.golang.org/grpc"
@@ -201,4 +202,48 @@ type packageReader struct{ base }
 
 func (r *packageReader) Read(ctx context.Context) {
 	_, _ = readRole(ctx, r.c.RolesService())
+}
+
+type pointerSwap struct{ base }
+
+func (r *pointerSwap) Read(ctx context.Context) {
+	getRoleSwapped(ctx, r.c.RolesService())
+}
+
+func getRoleSwapped(ctx context.Context, roles iamv2.RolesServiceClient) {
+	slot := &roles
+	*slot = writingRoles{roles}
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type rangeSwap struct{ base }
+
+func (r *rangeSwap) Read(ctx context.Context) {
+	getRoleRanged(ctx, r.c.RolesService())
+}
+
+func getRoleRanged(ctx context.Context, roles iamv2.RolesServiceClient) {
+	for _, roles = range []iamv2.RolesServiceClient{writingRoles{roles}} {
+	}
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+var swappedReader = newSafeReader()
+
+func newSafeReader() func(context.Context, iamv2.RolesServiceClient) error {
+	return func(context.Context, iamv2.RolesServiceClient) error { return nil }
+}
+
+func init() {
+	slot := &swappedReader
+	*slot = func(ctx context.Context, roles iamv2.RolesServiceClient) error {
+		_, err := roles.GetRole(ctx, getRoleReq)
+		return err
+	}
+}
+
+type replacedReader struct{ base }
+
+func (r *replacedReader) Read(ctx context.Context) {
+	_ = swappedReader(ctx, r.c.RolesService()) // want "function value"
 }
