@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -141,7 +142,7 @@ func TestImageRepo(t *testing.T) {
 			{
 				Config:      testImageRepo(update2),
 				Destroy:     true,
-				ExpectError: regexp.MustCompile(`deletion_protection`),
+				ExpectError: regexp.MustCompile(`image repo protected from deletion`),
 			},
 
 			// Apply deletion_protection = false to unlock deletion. The
@@ -289,6 +290,8 @@ func TestImageRepo_ModifyPlan(t *testing.T) {
 		state       map[string]any // nil means the resource does not exist yet
 		plan        map[string]any // nil means the resource is being destroyed
 		wantSummary string         // empty means no diagnostics
+		wantDetail  []string       // substrings the warning detail must contain
+		denyDetail  []string       // substrings the warning detail must not contain
 	}{{
 		name:  "create",
 		plan:  map[string]any{"parent_id": oldParent},
@@ -297,14 +300,17 @@ func TestImageRepo_ModifyPlan(t *testing.T) {
 		name:        "destroy with protection unset",
 		state:       map[string]any{"id": repoID, "parent_id": oldParent},
 		wantSummary: protectedSummary,
+		wantDetail:  []string{"This plan destroys image repo"},
 	}, {
 		name:        "destroy with protection true",
 		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": true},
 		wantSummary: protectedSummary,
+		wantDetail:  []string{"This plan destroys image repo"},
 	}, {
 		name:        "destroy with protection false",
 		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
 		wantSummary: permanentSummary,
+		wantDetail:  []string{"This plan destroys image repo"},
 	}, {
 		name:  "in-place update",
 		state: map[string]any{"id": repoID, "parent_id": oldParent},
@@ -314,15 +320,26 @@ func TestImageRepo_ModifyPlan(t *testing.T) {
 		state:       map[string]any{"id": repoID, "parent_id": oldParent},
 		plan:        map[string]any{"id": repoID, "parent_id": newParent},
 		wantSummary: protectedSummary,
+		wantDetail:  []string{"This plan replaces image repo"},
 	}, {
 		name:        "replace with protection false",
 		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
 		plan:        map[string]any{"id": repoID, "parent_id": newParent, "deletion_protection": false},
 		wantSummary: permanentSummary,
+		wantDetail:  []string{"This plan replaces image repo"},
+		denyDetail:  []string{"read from Terraform state"},
 	}, {
-		name:  "replace with unknown parent",
-		state: map[string]any{"id": repoID, "parent_id": oldParent},
-		plan:  map[string]any{"id": repoID, "parent_id": types.StringUnknown()},
+		name:        "replace with unknown parent",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent},
+		plan:        map[string]any{"id": repoID, "parent_id": types.StringUnknown()},
+		wantSummary: protectedSummary,
+		wantDetail:  []string{"This plan replaces image repo"},
+	}, {
+		name:        "replace while turning protection back on",
+		state:       map[string]any{"id": repoID, "parent_id": oldParent, "deletion_protection": false},
+		plan:        map[string]any{"id": repoID, "parent_id": newParent},
+		wantSummary: permanentSummary,
+		wantDetail:  []string{"This plan replaces image repo", "read from Terraform state"},
 	}}
 
 	ctx := context.Background()
@@ -378,6 +395,64 @@ func TestImageRepo_ModifyPlan(t *testing.T) {
 			}
 			if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Summary() != tt.wantSummary {
 				t.Fatalf("ModifyPlan diagnostics: got %v, want one warning %q", resp.Diagnostics, tt.wantSummary)
+			}
+			for _, want := range tt.wantDetail {
+				if got := resp.Diagnostics[0].Detail(); !strings.Contains(got, want) {
+					t.Errorf("ModifyPlan detail: got %q, want it to contain %q", got, want)
+				}
+			}
+			for _, deny := range tt.denyDetail {
+				if got := resp.Diagnostics[0].Detail(); strings.Contains(got, deny) {
+					t.Errorf("ModifyPlan detail: got %q, want it not to contain %q", got, deny)
+				}
+			}
+		})
+	}
+}
+
+func TestImageRepo_DeleteProtected(t *testing.T) {
+	ctx := context.Background()
+	r := &imageRepoResource{} // no client: the guard must return before any API call
+	var schemaResp fwresource.SchemaResponse
+	r.Schema(ctx, fwresource.SchemaRequest{}, &schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("Schema: %v", schemaResp.Diagnostics)
+	}
+	s := schemaResp.Schema
+
+	for _, tt := range []struct {
+		name string
+		prot types.Bool
+	}{
+		{name: "unset", prot: types.BoolNull()},
+		{name: "true", prot: types.BoolValue(true)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			objType, ok := s.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatalf("schema type: got %T, want tftypes.Object", s.Type().TerraformType(ctx))
+			}
+			vals := make(map[string]tftypes.Value, len(objType.AttributeTypes))
+			for name, at := range objType.AttributeTypes {
+				vals[name] = tftypes.NewValue(at, nil)
+			}
+			state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(objType, vals)}
+			if d := state.SetAttribute(ctx, path.Root("id"), "parent/repo"); d.HasError() {
+				t.Fatalf("SetAttribute(id): %v", d)
+			}
+			if d := state.SetAttribute(ctx, path.Root("deletion_protection"), tt.prot); d.HasError() {
+				t.Fatalf("SetAttribute(deletion_protection): %v", d)
+			}
+
+			req := fwresource.DeleteRequest{State: state}
+			resp := fwresource.DeleteResponse{State: state}
+			r.Delete(ctx, req, &resp)
+
+			if resp.Diagnostics.ErrorsCount() != 1 || resp.Diagnostics.Errors()[0].Summary() != "image repo protected from deletion" {
+				t.Fatalf("Delete diagnostics: got %v, want one protection error", resp.Diagnostics)
+			}
+			if resp.State.Raw.IsNull() {
+				t.Error("Delete removed the repo from state, want it kept")
 			}
 		})
 	}

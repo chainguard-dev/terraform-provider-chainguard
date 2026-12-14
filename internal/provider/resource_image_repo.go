@@ -23,6 +23,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	registry "chainguard.dev/sdk/proto/platform/registry/v1"
@@ -58,7 +60,9 @@ type imageRepoResourceModel struct {
 	Readme      types.String `tfsdk:"readme"`
 	SyncConfig  types.Object `tfsdk:"sync_config"`
 	Description types.String `tfsdk:"description"`
-	// Client-side deletion gate; never sent to the API. Null is treated as true.
+	// Client-side deletion gate checked in Delete. The API has no such field,
+	// but changing it is still an update, which re-sends the repo's settings.
+	// Null is treated as true.
 	DeletionProtection types.Bool `tfsdk:"deletion_protection"`
 	// Image tier (e.g. APPLICATION, BASE, etc.)
 	Tier       types.String `tfsdk:"tier"`
@@ -276,6 +280,7 @@ func (r *imageRepoResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	action := "destroys"
+	reprotected := false
 	if !req.Plan.Raw.IsNull() {
 		var plan imageRepoResourceModel
 		resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -284,11 +289,17 @@ func (r *imageRepoResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		}
 		// parent_id is the only attribute that forces replacement. The
 		// framework does not pass attribute-level RequiresReplace paths to
-		// resource-level ModifyPlan, so compare the values directly.
-		if plan.ParentID.IsUnknown() || plan.ParentID.Equal(state.ParentID) {
+		// resource-level ModifyPlan, so compare the values directly. Its
+		// RequiresReplace is unconditional, so an unknown planned value
+		// (for example a parent group created in the same plan) also
+		// replaces the repo and gets the same warning.
+		if plan.ParentID.Equal(state.ParentID) {
 			return
 		}
 		action = "replaces"
+		// Delete reads the flag from state, so turning protection back on
+		// in the same apply does not stop this replacement.
+		reprotected = protoutil.DefaultBool(plan.DeletionProtection, true)
 	}
 
 	if protoutil.DefaultBool(state.DeletionProtection, true) {
@@ -298,10 +309,11 @@ func (r *imageRepoResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		)
 		return
 	}
-	resp.Diagnostics.AddWarning(
-		"image repo deletion is permanent",
-		fmt.Sprintf("This plan %s image repo %q, which permanently deletes it and its tags from the Chainguard registry.", action, state.ID.ValueString()),
-	)
+	detail := fmt.Sprintf("This plan %s image repo %q, which permanently deletes it and its tags from the Chainguard registry.", action, state.ID.ValueString())
+	if reprotected {
+		detail += " deletion_protection is read from Terraform state, so turning it back on in this same apply does not stop the deletion. To keep the repo, apply deletion_protection = true before changing parent_id."
+	}
+	resp.Diagnostics.AddWarning("image repo deletion is permanent", detail)
 }
 
 // repoLocks provides per-key locking so that operations on different repos
@@ -787,6 +799,11 @@ func (r *imageRepoResource) Delete(ctx context.Context, req resource.DeleteReque
 		Id: id,
 	})
 	if err != nil {
+		// The repo is already gone, which is the outcome the destroy wanted.
+		if status.Code(err) == codes.NotFound {
+			tflog.Info(ctx, fmt.Sprintf("image repo %s already deleted", id))
+			return
+		}
 		resp.Diagnostics.Append(errorToDiagnostic(err, fmt.Sprintf("failed to delete image repo %q", id)))
 		return
 	}
