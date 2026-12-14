@@ -56,7 +56,7 @@ func TestImageOverlay(t *testing.T) {
 	packagesUpdate := original
 	packagesUpdate.packages = `["curl", "jq"]`
 
-	// Changing the selector kind forces replacement of the binding.
+	// Changing the selector kind updates the binding in place.
 	update := packagesUpdate
 	update.selector = `
     kind = "VARIANT"
@@ -122,12 +122,19 @@ func TestImageOverlay(t *testing.T) {
 					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay_binding.example`, `id`, &bindingID),
 				),
 			},
-			// Replacement testing: the new selector kind forces binding
-			// replacement; the overlay itself is unchanged.
+			// In-place update testing: the new selector kind updates the
+			// binding without replacing it; the overlay is unchanged.
 			{
 				Config: testImageOverlay(update),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(`chainguard_image_overlay.example`, plancheck.ResourceActionNoop),
+						plancheck.ExpectResourceAction(`chainguard_image_overlay_binding.example`, plancheck.ResourceActionUpdate),
+					},
+				},
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay.example`, `id`, &overlayID),
+					resource.TestCheckResourceAttrPtr(`chainguard_image_overlay_binding.example`, `id`, &bindingID),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.kind`, "VARIANT"),
 					resource.TestCheckResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.variant_type`, "DEV"),
 					resource.TestCheckNoResourceAttr(`chainguard_image_overlay_binding.example`, `tag_selector.tags`),

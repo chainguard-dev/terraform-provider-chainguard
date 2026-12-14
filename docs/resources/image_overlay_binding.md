@@ -86,7 +86,7 @@ resource "chainguard_image_overlay_binding" "exact" {
 
 ### Optional
 
-- `tag_selector` (Block, Optional) Selects which tags on the repo the overlay applies to. When bindings of different kinds match a tag, they layer in fixed precedence: ALL, then VARIANT, then EXACT. An overlay can be bound to a given repo only once. (see [below for nested schema](#nestedblock--tag_selector))
+- `tag_selector` (Block, Optional) Selects which tags on the repo the overlay applies to. When bindings of different kinds match a tag, they layer in fixed precedence: ALL, then VARIANT, then EXACT. An overlay can be bound to a given repo only once. Changing the selector updates the binding in place. (see [below for nested schema](#nestedblock--tag_selector))
 
 ### Read-Only
 
