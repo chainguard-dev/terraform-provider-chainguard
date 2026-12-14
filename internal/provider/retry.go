@@ -200,7 +200,8 @@ func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay 
 		}
 
 		// A read that is already retrying stops once other reads spend the
-		// budget.
+		// budget. It checks before its backoff and again before its next RPC,
+		// since the budget may be spent while it waits.
 		if attempt == retryMaxAttempts-1 || budget.spent() {
 			break
 		}
@@ -222,6 +223,9 @@ func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay 
 		case <-ctx.Done():
 			timer.Stop()
 			return result, ctx.Err()
+		}
+		if budget.spent() {
+			break
 		}
 	}
 

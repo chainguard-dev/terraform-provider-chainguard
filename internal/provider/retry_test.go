@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -322,6 +323,36 @@ func TestRetryBudget(t *testing.T) {
 		if calls != 2 {
 			t.Fatalf("calls = %d, want 2", calls)
 		}
+	})
+
+	t.Run("a read waiting out its backoff stops once other reads spend the budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &retryBudget{}
+			var calls atomic.Int64
+			done := make(chan error)
+			go func() {
+				_, err := withRetryWithDelay(context.Background(), "op", time.Second, b, func(context.Context) (int, error) {
+					calls.Add(1)
+					return 0, status.Error(codes.Internal, "outage")
+				})
+				done <- err
+			}()
+
+			synctest.Wait()
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("calls before the backoff ends = %d, want 1", n)
+			}
+			for range retryBudgetFailures {
+				b.failed()
+			}
+
+			if err := <-done; status.Code(err) != codes.Internal {
+				t.Fatalf("err code = %v, want Internal", status.Code(err))
+			}
+			if n := calls.Load(); n != 1 {
+				t.Fatalf("calls = %d, want 1: the read made an RPC after the budget was spent", n)
+			}
+		})
 	})
 
 	t.Run("non-retryable errors and cancellation leave it unchanged", func(t *testing.T) {
