@@ -172,6 +172,9 @@ type retryGuard struct {
 // it is given, such as a MarshalJSON that encoding/json calls. A read made
 // there would go unretried. The rules that keep a retry from repeating a write
 // don't depend on the walk.
+//
+// The guard catches the call shapes that ordinary changes produce. Code
+// written to evade it is out of its scope, and is left to code review.
 func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 	g := &retryGuard{
 		pkg:          pkg,
