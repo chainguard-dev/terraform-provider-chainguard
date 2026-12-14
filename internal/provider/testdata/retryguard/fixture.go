@@ -413,3 +413,26 @@ func (r *aliasIface) Read(ctx context.Context) {
 	var g aliasedGetter = r.c.RolesService()
 	_, _ = g.GetRole(ctx, getRoleReq) // want "through a local interface"
 }
+
+// aliasConvBase is replaced whole by a conversion whose target is spelled
+// through an alias of it.
+type aliasConvBase struct {
+	c iamv2.Clients
+	f float64
+}
+
+type aliasConvSource struct {
+	c iamv2.Clients
+	f float64
+}
+
+type aliasConvTarget = aliasConvBase
+
+func (b *aliasConvBase) setup(conn *grpc.ClientConn) {
+	b.c = iamv2.NewClientsFromConnection(conn)
+	*b = aliasConvTarget(aliasConvSource{c: fakeClients{}})
+}
+
+func (b *aliasConvBase) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", b.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
+}
