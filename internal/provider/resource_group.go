@@ -285,7 +285,7 @@ func (r *groupResource) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	// Query for the group using GetGroup instead of List-by-ID.
 	groupID := state.ID.ValueString()
-	g, err := r.prov.clientV2.IAM().GroupsService().GetGroup(ctx, &iamv2.GetGroupRequest{
+	g, err := retryRead(ctx, "get group", r.prov.clientV2.IAM().GroupsService().GetGroup, &iamv2.GetGroupRequest{
 		Uid: groupID,
 	})
 	if err != nil {

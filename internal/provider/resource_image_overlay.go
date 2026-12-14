@@ -219,7 +219,7 @@ func (r *imageOverlayResource) Read(ctx context.Context, req resource.ReadReques
 	}
 	tflog.Info(ctx, fmt.Sprintf("read image overlay request: %s", state.ID))
 
-	overlay, err := r.prov.clientV2.Registry().OverlaysService().GetOverlay(ctx, &regv2.GetOverlayRequest{
+	overlay, err := retryRead(ctx, "get image overlay", r.prov.clientV2.Registry().OverlaysService().GetOverlay, &regv2.GetOverlayRequest{
 		Uid: state.ID.ValueString(),
 	})
 	if err != nil {

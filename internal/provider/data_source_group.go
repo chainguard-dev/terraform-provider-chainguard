@@ -94,7 +94,7 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	tflog.Info(ctx, fmt.Sprintf("read group data-source request: name=%s, parent_id=%s", data.Name, data.ParentID))
 
 	if data.ID.ValueString() != "" {
-		g, err := d.prov.clientV2.IAM().GroupsService().GetGroup(ctx, &iamv2.GetGroupRequest{
+		g, err := retryRead(ctx, "get group", d.prov.clientV2.IAM().GroupsService().GetGroup, &iamv2.GetGroupRequest{
 			Uid: data.ID.ValueString(),
 		})
 		if err != nil {
@@ -113,7 +113,7 @@ func (d *groupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	if data.ParentID.ValueString() != "" && data.ParentID.ValueString() != "/" {
 		uf.ChildrenOf = data.ParentID.ValueString()
 	}
-	groups, err := d.prov.clientV2.IAM().ListGroupsAll(ctx, &iamv2.ListGroupsRequest{
+	groups, err := listGroups(ctx, d.prov.clientV2.IAM(), &iamv2.ListGroupsRequest{
 		Uidp: uf,
 		Name: data.Name.ValueString(),
 	})

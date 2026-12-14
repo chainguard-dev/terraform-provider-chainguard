@@ -420,7 +420,7 @@ func (r *imageRepoResource) Read(ctx context.Context, req resource.ReadRequest, 
 
 	// Query for the repo to update state
 	id := state.ID.ValueString()
-	repoList, err := r.prov.client.Registry().Registry().ListRepos(ctx, &registry.RepoFilter{
+	repoList, err := retryRead(ctx, "list image repos", r.prov.client.Registry().Registry().ListRepos, &registry.RepoFilter{
 		Id: id,
 	})
 	if err != nil {

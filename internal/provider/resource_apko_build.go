@@ -149,7 +149,7 @@ func (r *BuildResource) Read(ctx context.Context, req resource.ReadRequest, resp
 	// 2. Re-resolve the build config.
 	// 3. Compare the locked configurations to see if a rebuild is needed.
 	if !data.Id.IsNull() {
-		reports, err := r.prov.client.Registry().Registry().ListBuildReports(ctx, &registry.BuildReportFilter{
+		reports, err := retryRead(ctx, "list build reports", r.prov.client.Registry().Registry().ListBuildReports, &registry.BuildReportFilter{
 			Uidp: &v1.UIDPFilter{
 				DescendantsOf: data.Id.ValueString(),
 			},
@@ -174,7 +174,7 @@ func (r *BuildResource) Read(ctx context.Context, req resource.ReadRequest, resp
 				return
 			}
 			cfg := registryconv.ToApkoProto(*cfgRaw)
-			want, err := r.prov.client.Registry().Apko().ResolveConfig(ctx, &registry.ResolveConfigRequest{
+			want, err := retryRead(ctx, "resolve apko config", r.prov.client.Registry().Apko().ResolveConfig, &registry.ResolveConfigRequest{
 				Config:   cfg,
 				RepoUidp: data.Repo.ValueString(),
 			})

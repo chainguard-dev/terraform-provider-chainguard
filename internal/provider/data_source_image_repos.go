@@ -154,7 +154,7 @@ func (d *imageReposDataSource) Read(ctx context.Context, req datasource.ReadRequ
 		}
 	}
 
-	repos, err := d.prov.clientV2.Registry().ListReposAll(ctx, listReq)
+	repos, err := listRepos(ctx, d.prov.clientV2.Registry(), listReq)
 	if err != nil {
 		resp.Diagnostics.Append(errorToDiagnostic(err, "failed to list repos"))
 		return

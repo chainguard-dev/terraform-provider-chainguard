@@ -124,7 +124,7 @@ func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	tflog.Info(ctx, "read role data-source request", map[string]any{"input-params": data.InputParams()})
 
 	if data.ID.ValueString() != "" {
-		role, err := d.prov.clientV2.IAM().RolesService().GetRole(ctx, &iamv2.GetRoleRequest{
+		role, err := retryRead(ctx, "get role", d.prov.clientV2.IAM().RolesService().GetRole, &iamv2.GetRoleRequest{
 			Uid: data.ID.ValueString(),
 		})
 		if err != nil {
@@ -155,7 +155,7 @@ func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	if v := data.Parent.ValueString(); v != "" && v != "/" {
 		uf.ChildrenOf = v
 	}
-	roles, err := d.prov.clientV2.IAM().ListRolesAll(ctx, &iamv2.ListRolesRequest{
+	roles, err := listRoles(ctx, d.prov.clientV2.IAM(), &iamv2.ListRolesRequest{
 		Uidp: uf,
 		Name: data.Name.ValueString(),
 	})

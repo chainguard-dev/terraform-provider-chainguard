@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -41,7 +42,7 @@ var retryBaseDelay = 2 * time.Second
 // These are deliberately retried here rather than added to the global dial
 // interceptor: that interceptor retries every RPC including non-idempotent
 // mutations, where re-issuing on an ambiguous Unknown/Internal is unsafe.
-// Lookup is idempotent, so scoping the wider set to this read is the safe call.
+// withRetry wraps only reads, which are idempotent.
 func isRetryable(err error) bool {
 	// Require a genuine gRPC status: status.Code maps any non-status error to
 	// codes.Unknown, which would make every plain error look retryable.
@@ -74,6 +75,18 @@ func backoffDelay(baseDelay time.Duration, attempt int) time.Duration {
 // fn must be idempotent; only read-only / lookup calls should use this.
 func withRetry[T any](ctx context.Context, operation string, fn func(context.Context) (T, error)) (T, error) {
 	return withRetryWithDelay(ctx, operation, retryBaseDelay, fn)
+}
+
+// retryRead calls rpc with req through withRetry.
+//
+// It is the only caller of withRetry outside tests. rpc must be a read method,
+// such as GetRole, of a Chainguard SDK client that an SDK constructor made.
+// TestRetryBoundary enforces both. Accepting a closure would let a retry replay a write after
+// an ambiguous error.
+func retryRead[Req, Resp any](ctx context.Context, operation string, rpc func(context.Context, Req, ...grpc.CallOption) (Resp, error), req Req) (Resp, error) {
+	return withRetry(ctx, operation, func(ctx context.Context) (Resp, error) {
+		return rpc(ctx, req)
+	})
 }
 
 // withRetryWithDelay is withRetry with an injectable base delay so tests can

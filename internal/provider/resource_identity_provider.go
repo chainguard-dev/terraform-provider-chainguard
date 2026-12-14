@@ -235,7 +235,7 @@ func (r *identityProviderResource) Read(ctx context.Context, req resource.ReadRe
 	tflog.Info(ctx, fmt.Sprintf("read identity provider request: %s", state.ID))
 
 	id := state.ID.ValueString()
-	idp, err := r.prov.clientV2.IAM().IdentityProvidersService().GetIdentityProvider(ctx, &iamv2.GetIdentityProviderRequest{
+	idp, err := retryRead(ctx, "get identity provider", r.prov.clientV2.IAM().IdentityProvidersService().GetIdentityProvider, &iamv2.GetIdentityProviderRequest{
 		Uid: id,
 	})
 	if err != nil {
