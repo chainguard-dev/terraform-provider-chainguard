@@ -7,6 +7,7 @@ package provider
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -18,12 +19,53 @@ import (
 const (
 	retryMaxAttempts = 5
 	retryMaxDelay    = 16 * time.Second
+
+	// retryBudgetFailures is how many reads may fail on transient errors, with
+	// no successful read between them, before a retryBudget is spent. A blip
+	// that fails a read or two leaves retries on. A sustained outage spends the
+	// budget as soon as the first concurrent reads fail.
+	retryBudgetFailures = 3
 )
 
 // retryBaseDelay is the first backoff interval; later intervals double up to
 // retryMaxDelay. It is a var (not const) so tests can set it to zero and drive
 // the retry path without sleeping.
 var retryBaseDelay = 2 * time.Second
+
+// retryBudget stops retries while the API keeps failing.
+//
+// Terraform keeps scheduling independent reads after one fails, so without a
+// budget a sustained outage would cost every read the full backoff.
+// Once retryBudgetFailures reads have failed on transient errors with no
+// successful read between them, reads make one attempt. The next successful
+// read restores retries.
+//
+// The zero value is an unspent budget. It is safe for concurrent use.
+type retryBudget struct {
+	// failures counts reads that ended on a transient error since the last
+	// successful read.
+	failures atomic.Int64
+}
+
+// readBudget is the budget every read in the provider process shares.
+var readBudget retryBudget
+
+// spent reports whether reads should stop retrying.
+func (b *retryBudget) spent() bool {
+	return b.failures.Load() >= retryBudgetFailures
+}
+
+// succeeded records a successful read. It reports whether that restored
+// retries.
+func (b *retryBudget) succeeded() bool {
+	return b.failures.Swap(0) >= retryBudgetFailures
+}
+
+// failed records a read that ended on a transient error. It reports whether
+// that spent the budget.
+func (b *retryBudget) failed() bool {
+	return b.failures.Add(1) == retryBudgetFailures
+}
 
 // isRetryable reports whether err is a transient, server-side gRPC failure
 // where retrying an idempotent call may succeed.
@@ -69,12 +111,13 @@ func backoffDelay(baseDelay time.Duration, attempt int) time.Duration {
 
 // withRetry invokes fn, retrying with exponential backoff (2s, 4s, 8s, 16s)
 // while it returns a transient gRPC error (see isRetryable). It returns the
-// first successful result, or the last error once attempts are exhausted. If
-// ctx is cancelled during a backoff, the context error is returned.
+// first successful result, or the last error once attempts are exhausted or
+// readBudget is spent. If ctx is cancelled during a backoff, the context error
+// is returned.
 //
 // fn must be idempotent; only read-only / lookup calls should use this.
 func withRetry[T any](ctx context.Context, operation string, fn func(context.Context) (T, error)) (T, error) {
-	return withRetryWithDelay(ctx, operation, retryBaseDelay, fn)
+	return withRetryWithDelay(ctx, operation, retryBaseDelay, &readBudget, fn)
 }
 
 // retryRead calls rpc with req through withRetry.
@@ -89,21 +132,32 @@ func retryRead[Req, Resp any](ctx context.Context, operation string, rpc func(co
 	})
 }
 
-// withRetryWithDelay is withRetry with an injectable base delay so tests can
-// exercise the retry loop without sleeping.
-func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay time.Duration, fn func(context.Context) (T, error)) (T, error) {
+// withRetryWithDelay is withRetry with an injectable base delay and budget, so
+// tests can exercise the retry loop without sleeping or sharing readBudget.
+func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay time.Duration, budget *retryBudget, fn func(context.Context) (T, error)) (T, error) {
 	var (
-		result T
-		err    error
+		result   T
+		err      error
+		attempts int
 	)
 	for attempt := range retryMaxAttempts {
 		result, err = fn(ctx)
-		if err == nil || !isRetryable(err) {
+		attempts = attempt + 1
+		if err == nil {
+			if budget.succeeded() {
+				tflog.Info(ctx, "a read succeeded, so reads retry transient errors again", map[string]any{
+					"operation": operation,
+				})
+			}
+			return result, nil
+		}
+		if !isRetryable(err) {
 			return result, err
 		}
 
-		// Don't sleep after the final attempt.
-		if attempt == retryMaxAttempts-1 {
+		// A read that is already retrying stops once other reads spend the
+		// budget.
+		if attempt == retryMaxAttempts-1 || budget.spent() {
 			break
 		}
 
@@ -135,12 +189,17 @@ func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay 
 		return result, ctxErr
 	}
 
-	// All attempts exhausted on a retryable error: surface it in logs since the
-	// per-attempt retries above only log at DEBUG.
-	tflog.Warn(ctx, "exhausted retries after transient errors", map[string]any{
+	// The per-attempt retries above only log at DEBUG, so surface the failure.
+	tflog.Warn(ctx, "giving up after transient errors", map[string]any{
 		"operation": operation,
-		"attempts":  retryMaxAttempts,
+		"attempts":  attempts,
 		"code":      status.Code(err).String(),
 	})
+	if budget.failed() {
+		tflog.Warn(ctx, "reads stop retrying transient errors until a read succeeds", map[string]any{
+			"operation":    operation,
+			"failed_reads": retryBudgetFailures,
+		})
+	}
 	return result, err
 }
