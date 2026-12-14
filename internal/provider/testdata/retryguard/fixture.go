@@ -304,3 +304,56 @@ func (r *unlistedConstructor) setup(conn *grpc.ClientConn) {
 func (r *unlistedConstructor) Read(ctx context.Context) {
 	_, _ = retryRead(ctx, "get role", r.roles.GetRole, getRoleReq) // want "no SDK constructor"
 }
+
+// swappedBase is set by a constructor, then replaced whole by an anonymous
+// struct value with the same fields, which is assignable to it.
+type swappedBase struct {
+	c iamv2.Clients
+	n int
+}
+
+func (b *swappedBase) setup(conn *grpc.ClientConn) {
+	b.c = iamv2.NewClientsFromConnection(conn)
+	*b = struct {
+		c iamv2.Clients
+		n int
+	}{c: fakeClients{}}
+}
+
+func (b *swappedBase) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", b.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type reader struct{}
+
+func (reader) get(ctx context.Context, _, actual iamv2.RolesServiceClient) {
+	_, _ = retryRead(ctx, "get role", actual.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type methodExpr struct{ base }
+
+// Read calls get as a method expression, whose receiver is its first argument.
+func (r *methodExpr) Read(ctx context.Context) {
+	reader.get(reader{}, ctx, r.c.RolesService(), writingRoles{r.c.RolesService()})
+}
+
+// convertedBase is replaced whole by converting a value of another named type
+// with the same fields.
+type convertedBase struct {
+	c iamv2.Clients
+	m string
+}
+
+type convSource struct {
+	c iamv2.Clients
+	m string
+}
+
+func (b *convertedBase) setup(conn *grpc.ClientConn) {
+	b.c = iamv2.NewClientsFromConnection(conn)
+	*b = convertedBase(convSource{c: fakeClients{}})
+}
+
+func (b *convertedBase) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", b.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
+}

@@ -142,6 +142,8 @@ type retryGuard struct {
 	funcValues   map[*types.Func]bool
 	fieldValues  map[*types.Var][]ast.Expr
 	addrTaken    map[*types.Var]bool
+	fieldOwner   map[*types.Var]*types.Named
+	replaceable  map[*types.Named]bool
 	trusting     map[types.Object]bool
 	valuesWalked map[*types.Var]bool
 	visited      map[*types.Func]bool
@@ -189,6 +191,8 @@ func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 		funcValues:   map[*types.Func]bool{},
 		fieldValues:  map[*types.Var][]ast.Expr{},
 		addrTaken:    map[*types.Var]bool{},
+		fieldOwner:   map[*types.Var]*types.Named{},
+		replaceable:  map[*types.Named]bool{},
 		trusting:     map[types.Object]bool{},
 		valuesWalked: map[*types.Var]bool{},
 		visited:      map[*types.Func]bool{},
@@ -202,6 +206,7 @@ func checkRetryBoundary(pkg *packages.Package) ([]retryFinding, int) {
 		}
 	}
 	g.index()
+	g.findReplaceableStructs()
 
 	for _, f := range pkg.Syntax {
 		for _, imp := range f.Imports {
@@ -328,6 +333,84 @@ func (g *retryGuard) index() {
 						g.addrTaken[v] = true
 					}
 				}
+			}
+			return true
+		})
+	}
+}
+
+// findReplaceableStructs records the struct type that declares each field of
+// a package-level struct type, and marks such a type replaceable when another
+// value can take its place without an assignment to its fields: when an
+// anonymous struct type shares its underlying struct, which makes it
+// assignable, or when a conversion produces it, or a pointer to it, from
+// another type.
+func (g *retryGuard) findReplaceableStructs() {
+	info := g.pkg.TypesInfo
+	var owners []*types.Named
+	scope := g.pkg.Types.Scope()
+	for _, name := range scope.Names() {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		named, ok := tn.Type().(*types.Named)
+		if !ok {
+			continue
+		}
+		st, ok := named.Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		owners = append(owners, named)
+		for f := range st.Fields() {
+			g.fieldOwner[f] = named
+		}
+	}
+
+	// Only values can stand in. The struct type expression in a type's own
+	// declaration is also anonymous, and isn't one.
+	for _, tv := range info.Types {
+		if !tv.IsValue() {
+			continue
+		}
+		t := tv.Type
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		if _, anonymous := t.(*types.Struct); !anonymous {
+			continue
+		}
+		for _, owner := range owners {
+			if types.Identical(t, owner.Underlying()) {
+				g.replaceable[owner] = true
+			}
+		}
+	}
+
+	for _, f := range g.pkg.Syntax {
+		ast.Inspect(f, func(n ast.Node) bool {
+			c, ok := n.(*ast.CallExpr)
+			if !ok || len(c.Args) != 1 {
+				return true
+			}
+			if tv, ok := info.Types[c.Fun]; !ok || !tv.IsType() {
+				return true
+			}
+			to := info.TypeOf(c)
+			if p, ok := to.(*types.Pointer); ok {
+				to = p.Elem()
+			}
+			named, ok := to.(*types.Named)
+			if !ok {
+				return true
+			}
+			from := info.TypeOf(c.Args[0])
+			if p, ok := from.(*types.Pointer); ok {
+				from = p.Elem()
+			}
+			if !types.Identical(from, named) {
+				g.replaceable[named] = true
 			}
 			return true
 		})
@@ -466,8 +549,14 @@ func (g *retryGuard) trustedClient(e ast.Expr) bool {
 // trustedField reports whether every value the package gives the unexported
 // field v is nil or an SDK constructor's result, and nothing takes its address.
 // Code outside the package can't set an unexported field.
+//
+// v must belong to a struct type declared at package scope that no other type
+// in the package can stand in for. A value of a different type with the same
+// underlying struct, such as an anonymous struct literal, is assignable to it
+// and would replace v without an assignment to v.
 func (g *retryGuard) trustedField(v *types.Var) bool {
-	if v.Exported() || g.addrTaken[v] || g.trusting[v] {
+	owner := g.fieldOwner[v]
+	if owner == nil || g.replaceable[owner] || v.Exported() || g.addrTaken[v] || g.trusting[v] {
 		return false
 	}
 	g.trusting[v] = true
@@ -536,7 +625,15 @@ func (g *retryGuard) trustedParam(v *types.Var) bool {
 	g.trusting[v] = true
 	defer delete(g.trusting, v)
 	for _, c := range sites {
-		if pos.i >= len(c.Args) || !g.trustedClient(c.Args[pos.i]) {
+		i := pos.i
+		// A method expression such as T.m(recv, a, b) passes the receiver as
+		// its first argument.
+		if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+			if s := g.pkg.TypesInfo.Selections[sel]; s != nil && s.Kind() == types.MethodExpr {
+				i++
+			}
+		}
+		if i >= len(c.Args) || !g.trustedClient(c.Args[i]) {
 			return false
 		}
 	}
