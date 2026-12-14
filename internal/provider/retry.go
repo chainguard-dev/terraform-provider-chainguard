@@ -7,6 +7,7 @@ package provider
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -32,23 +34,63 @@ const (
 // the retry path without sleeping.
 var retryBaseDelay = 2 * time.Second
 
-// retryBudget stops retries while the API keeps failing.
+// retryBudget stops retrying reads of one API while it keeps failing.
 //
 // Terraform keeps scheduling independent reads after one fails, so without a
 // budget a sustained outage would cost every read the full backoff.
-// Once retryBudgetFailures reads have failed on transient errors with no
-// successful read between them, reads make one attempt. The next successful
-// read restores retries.
+// Once retryBudgetFailures reads of the API have failed on transient errors
+// with no successful read between them, its reads make one attempt. The next
+// successful read restores retries.
 //
 // The zero value is an unspent budget. It is safe for concurrent use.
 type retryBudget struct {
+	// api is the budgetKey the budget belongs to, for logs.
+	api string
+
 	// failures counts reads that ended on a transient error since the last
 	// successful read.
 	failures atomic.Int64
 }
 
-// readBudget is the budget every read in the provider process shares.
-var readBudget retryBudget
+// readBudgets holds the provider process's retryBudget for each API.
+//
+// An outage usually takes down one backend. A budget shared with a healthy API
+// would be restored by that API's successful reads, so it would never stay
+// spent.
+var readBudgets retryBudgets
+
+// retryBudgets maps budgetKey values to budgets. The zero value is empty and
+// ready to use. It is safe for concurrent use.
+type retryBudgets struct {
+	mu      sync.Mutex
+	budgets map[string]*retryBudget
+}
+
+// get returns the budget for key, creating it on first use.
+func (bs *retryBudgets) get(key string) *retryBudget {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	b, ok := bs.budgets[key]
+	if !ok {
+		if bs.budgets == nil {
+			bs.budgets = map[string]*retryBudget{}
+		}
+		b = &retryBudget{api: key}
+		bs.budgets[key] = b
+	}
+	return b
+}
+
+// budgetKey names the API that serves req: the protobuf package of its
+// message, such as chainguard.platform.iam.v2beta1. It returns "" for a req
+// that isn't a protobuf message.
+func budgetKey(req any) string {
+	m, ok := req.(proto.Message)
+	if !ok {
+		return ""
+	}
+	return string(m.ProtoReflect().Descriptor().FullName().Parent())
+}
 
 // spent reports whether reads should stop retrying.
 func (b *retryBudget) spent() bool {
@@ -112,28 +154,29 @@ func backoffDelay(baseDelay time.Duration, attempt int) time.Duration {
 // withRetry invokes fn, retrying with exponential backoff (2s, 4s, 8s, 16s)
 // while it returns a transient gRPC error (see isRetryable). It returns the
 // first successful result, or the last error once attempts are exhausted or
-// readBudget is spent. If ctx is cancelled during a backoff, the context error
-// is returned.
+// budget is spent. If ctx is cancelled during a backoff, the context error is
+// returned.
 //
 // fn must be idempotent; only read-only / lookup calls should use this.
-func withRetry[T any](ctx context.Context, operation string, fn func(context.Context) (T, error)) (T, error) {
-	return withRetryWithDelay(ctx, operation, retryBaseDelay, &readBudget, fn)
+func withRetry[T any](ctx context.Context, operation string, budget *retryBudget, fn func(context.Context) (T, error)) (T, error) {
+	return withRetryWithDelay(ctx, operation, retryBaseDelay, budget, fn)
 }
 
-// retryRead calls rpc with req through withRetry.
+// retryRead calls rpc with req through withRetry, against the readBudgets
+// budget for req's API.
 //
 // It is the only caller of withRetry outside tests. rpc must be a read method,
 // such as GetRole, of a Chainguard SDK client that an SDK constructor made.
 // TestRetryBoundary enforces both. Accepting a closure would let a retry replay a write after
 // an ambiguous error.
 func retryRead[Req, Resp any](ctx context.Context, operation string, rpc func(context.Context, Req, ...grpc.CallOption) (Resp, error), req Req) (Resp, error) {
-	return withRetry(ctx, operation, func(ctx context.Context) (Resp, error) {
+	return withRetry(ctx, operation, readBudgets.get(budgetKey(req)), func(ctx context.Context) (Resp, error) {
 		return rpc(ctx, req)
 	})
 }
 
-// withRetryWithDelay is withRetry with an injectable base delay and budget, so
-// tests can exercise the retry loop without sleeping or sharing readBudget.
+// withRetryWithDelay is withRetry with an injectable base delay so tests can
+// exercise the retry loop without sleeping.
 func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay time.Duration, budget *retryBudget, fn func(context.Context) (T, error)) (T, error) {
 	var (
 		result   T
@@ -145,8 +188,9 @@ func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay 
 		attempts = attempt + 1
 		if err == nil {
 			if budget.succeeded() {
-				tflog.Info(ctx, "a read succeeded, so reads retry transient errors again", map[string]any{
+				tflog.Info(ctx, "a read succeeded, so reads of its API retry transient errors again", map[string]any{
 					"operation": operation,
+					"api":       budget.api,
 				})
 			}
 			return result, nil
@@ -196,8 +240,9 @@ func withRetryWithDelay[T any](ctx context.Context, operation string, baseDelay 
 		"code":      status.Code(err).String(),
 	})
 	if budget.failed() {
-		tflog.Warn(ctx, "reads stop retrying transient errors until a read succeeds", map[string]any{
+		tflog.Warn(ctx, "reads of this API stop retrying transient errors until one succeeds", map[string]any{
 			"operation":    operation,
+			"api":          budget.api,
 			"failed_reads": retryBudgetFailures,
 		})
 	}

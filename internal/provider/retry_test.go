@@ -15,6 +15,10 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	iamv2 "chainguard.dev/sdk/proto/chainguard/platform/iam/v2beta1"
+	regv2 "chainguard.dev/sdk/proto/chainguard/platform/registry/v2beta1"
+	registry "chainguard.dev/sdk/proto/platform/registry/v1"
 )
 
 func TestIsRetryable(t *testing.T) {
@@ -74,7 +78,7 @@ func TestWithRetry(t *testing.T) {
 	// Use a zero base delay so the test does not actually sleep.
 	t.Run("succeeds on first attempt", func(t *testing.T) {
 		calls := 0
-		got, err := withRetry(context.Background(), "op", func(context.Context) (int, error) {
+		got, err := withRetry(context.Background(), "op", &retryBudget{}, func(context.Context) (int, error) {
 			calls++
 			return 42, nil
 		})
@@ -141,7 +145,7 @@ func TestWithRetry(t *testing.T) {
 
 	t.Run("does not retry non-retryable error", func(t *testing.T) {
 		calls := 0
-		_, err := withRetry(context.Background(), "op", func(context.Context) (int, error) {
+		_, err := withRetry(context.Background(), "op", &retryBudget{}, func(context.Context) (int, error) {
 			calls++
 			return 0, status.Error(codes.NotFound, "missing")
 		})
@@ -407,4 +411,65 @@ func TestRetryBudget(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestBudgetKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  any
+		want string
+	}{
+		{"iam v2beta1", &iamv2.GetRoleBindingRequest{}, "chainguard.platform.iam.v2beta1"},
+		{"another iam v2beta1 service", &iamv2.GetGroupRequest{}, "chainguard.platform.iam.v2beta1"},
+		{"registry v2beta1", &regv2.ListReposRequest{}, "chainguard.platform.registry.v2beta1"},
+		{"registry v1", &registry.RepoFilter{}, "chainguard.platform.registry"},
+		{"not a protobuf message", 42, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := budgetKey(tc.req); got != tc.want {
+				t.Errorf("budgetKey(%T) = %q, want %q", tc.req, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryBudgets(t *testing.T) {
+	var bs retryBudgets
+	iam := bs.get("chainguard.platform.iam.v2beta1")
+	if bs.get("chainguard.platform.iam.v2beta1") != iam {
+		t.Fatal("get returned a different budget for the same key")
+	}
+	reg := bs.get("chainguard.platform.registry.v2beta1")
+	if reg == iam {
+		t.Fatal("get returned the same budget for different keys")
+	}
+
+	for range retryBudgetFailures {
+		calls := 0
+		_, _ = withRetryWithDelay(context.Background(), "op", 0, iam, failRead(&calls))
+	}
+	if _, err := withRetryWithDelay(context.Background(), "op", 0, reg, func(context.Context) (int, error) { return 7, nil }); err != nil {
+		t.Fatalf("registry read: %v", err)
+	}
+	if !iam.spent() {
+		t.Fatal("a registry success restored the IAM budget")
+	}
+
+	calls := 0
+	_, _ = withRetryWithDelay(context.Background(), "op", 0, reg, failRead(&calls))
+	if calls != retryMaxAttempts {
+		t.Fatalf("registry calls while the IAM budget is spent = %d, want %d", calls, retryMaxAttempts)
+	}
+
+	var wg sync.WaitGroup
+	got := make([]*retryBudget, 20)
+	for i := range got {
+		wg.Go(func() { got[i] = bs.get("chainguard.platform.events") })
+	}
+	wg.Wait()
+	for i, b := range got {
+		if b != got[0] {
+			t.Fatalf("concurrent get %d returned a different budget", i)
+		}
+	}
 }
