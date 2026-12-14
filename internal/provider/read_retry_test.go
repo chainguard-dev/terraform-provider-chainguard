@@ -24,13 +24,24 @@ import (
 	registry "chainguard.dev/sdk/proto/platform/registry/v1"
 )
 
-// noRetryDelay sets retryBaseDelay to zero for the test. Tests that call it
-// share the package global, so none of them may call t.Parallel().
-func noRetryDelay(t *testing.T) {
+// isolateRetries sets retryBaseDelay to zero and gives the test unspent
+// readBudgets. Tests that call it share those package globals, so none of them
+// may call t.Parallel().
+func isolateRetries(t *testing.T) {
 	t.Helper()
 	old := retryBaseDelay
 	retryBaseDelay = 0
-	t.Cleanup(func() { retryBaseDelay = old })
+	clearReadBudgets()
+	t.Cleanup(func() {
+		retryBaseDelay = old
+		clearReadBudgets()
+	})
+}
+
+func clearReadBudgets() {
+	readBudgets.mu.Lock()
+	defer readBudgets.mu.Unlock()
+	readBudgets.budgets = nil
 }
 
 const (
@@ -114,7 +125,7 @@ func newTestRolebinding(t *testing.T, rbs *fakeRoleBindings) (*rolebindingResour
 }
 
 func TestRolebindingRead_Retry(t *testing.T) {
-	noRetryDelay(t)
+	isolateRetries(t)
 	ctx := context.Background()
 
 	read := func(t *testing.T, rbs *fakeRoleBindings) resource.ReadResponse {
@@ -175,10 +186,53 @@ func TestRolebindingRead_Retry(t *testing.T) {
 			t.Fatalf("GetRoleBinding calls = %d, want %d", rbs.gets, retryMaxAttempts)
 		}
 	})
+
+	t.Run("makes one attempt while the IAM budget is spent, until an IAM read succeeds", func(t *testing.T) {
+		readBudgets.get(budgetKey(&iamv2.GetRoleBindingRequest{})).failures.Store(retryBudgetFailures)
+
+		failing := &fakeRoleBindings{getResults: []rbResult{
+			{err: status.Error(codes.Internal, "Internal server error")},
+		}}
+		if resp := read(t, failing); !resp.Diagnostics.HasError() {
+			t.Fatal("expected an error diagnostic")
+		}
+		if failing.gets != 1 {
+			t.Fatalf("GetRoleBinding calls while spent = %d, want 1", failing.gets)
+		}
+
+		repos := &pagedRepos{results: map[string][]pageResult{
+			"": {{resp: &regv2.ListReposResponse{}}},
+		}}
+		if _, err := listRepos(ctx, fakeRegistryV2{repos: repos}, &regv2.ListReposRequest{}); err != nil {
+			t.Fatalf("listRepos: %v", err)
+		}
+		failing = &fakeRoleBindings{getResults: []rbResult{
+			{err: status.Error(codes.Internal, "Internal server error")},
+		}}
+		read(t, failing)
+		if failing.gets != 1 {
+			t.Fatalf("GetRoleBinding calls after a registry read succeeded = %d, want 1", failing.gets)
+		}
+
+		ok := &fakeRoleBindings{getResults: []rbResult{
+			{rb: &iamv2.RoleBinding{Uid: testRBID, IdentityUid: testRBIdentity, RoleUid: testRBRole}},
+		}}
+		if resp := read(t, ok); resp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics.Errors())
+		}
+
+		failing = &fakeRoleBindings{getResults: []rbResult{
+			{err: status.Error(codes.Internal, "Internal server error")},
+		}}
+		read(t, failing)
+		if failing.gets != retryMaxAttempts {
+			t.Fatalf("GetRoleBinding calls after an IAM read succeeded = %d, want %d", failing.gets, retryMaxAttempts)
+		}
+	})
 }
 
 func TestRolebindingWrites_NoRetry(t *testing.T) {
-	noRetryDelay(t)
+	isolateRetries(t)
 	ctx := context.Background()
 
 	writes := map[string]func(*rolebindingResource, tfsdk.State) bool{
@@ -236,7 +290,7 @@ func (s *sequenceVersionMetadata) GetPackageVersionMetadata(context.Context, *re
 }
 
 func TestCalculate_Retry(t *testing.T) {
-	noRetryDelay(t)
+	isolateRetries(t)
 	ctx := context.Background()
 
 	t.Run("retries a transient error, then reads", func(t *testing.T) {
@@ -313,7 +367,7 @@ type fakeRegistryV2 struct {
 func (f fakeRegistryV2) ReposService() regv2.ReposServiceClient { return f.repos }
 
 func TestListRepos_RetriesEachPage(t *testing.T) {
-	noRetryDelay(t)
+	isolateRetries(t)
 
 	repos := &pagedRepos{results: map[string][]pageResult{
 		"": {
