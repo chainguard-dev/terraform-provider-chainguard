@@ -274,3 +274,33 @@ type parenReplacedReader struct{ base }
 func (r *parenReplacedReader) Read(ctx context.Context) {
 	_ = parenReader(ctx, r.c.RolesService()) // want "function value"
 }
+
+// roleGetter is RPC-shaped, so an SDK RolesServiceClient satisfies it.
+type roleGetter interface {
+	GetRole(context.Context, *iamv2.GetRoleRequest, ...grpc.CallOption) (*iamv2.Role, error)
+}
+
+type noopGetter struct{}
+
+func (noopGetter) GetRole(context.Context, *iamv2.GetRoleRequest, ...grpc.CallOption) (*iamv2.Role, error) {
+	return nil, nil
+}
+
+var _ roleGetter = noopGetter{}
+
+type localIface struct{ base }
+
+func (r *localIface) Read(ctx context.Context) {
+	var g roleGetter = r.c.RolesService()
+	_, _ = g.GetRole(ctx, getRoleReq) // want "through a local interface"
+}
+
+type unlistedConstructor struct{ roles iamv2.RolesServiceClient }
+
+func (r *unlistedConstructor) setup(conn *grpc.ClientConn) {
+	r.roles = iamv2.NewRolesServiceClient(conn)
+}
+
+func (r *unlistedConstructor) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", r.roles.GetRole, getRoleReq) // want "no SDK constructor"
+}

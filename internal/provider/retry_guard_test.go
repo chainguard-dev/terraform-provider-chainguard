@@ -477,15 +477,25 @@ func (g *retryGuard) trustedField(v *types.Var) bool {
 	return true
 }
 
-// constructed reports whether e is nil, a call of a package-level function of
-// the SDK's proto packages such as clientsv2.NewClients, or a variable whose
-// address is never taken and every value of which is one of those.
+// sdkConstructors are the SDK functions that build a client over a gRPC
+// connection. A prefix match on the SDK's packages would also trust a future
+// function that takes a client and returns one, such as a wrapper.
+var sdkConstructors = map[string]bool{
+	"chainguard.dev/sdk/proto/platform.NewPlatformClients":                              true,
+	"chainguard.dev/sdk/proto/chainguard/platform/clients/v2beta1.NewClients":           true,
+	"chainguard.dev/sdk/proto/chainguard/platform/clients/v2.NewClients":                true,
+	"chainguard.dev/sdk/proto/chainguard/platform/iam/v2beta1.NewClientsFromConnection": true,
+}
+
+// constructed reports whether e is nil, a call of one of sdkConstructors, or a
+// variable whose address is never taken and every value of which is one of
+// those.
 func (g *retryGuard) constructed(e ast.Expr) bool {
 	info := g.pkg.TypesInfo
 	switch e := ast.Unparen(e).(type) {
 	case *ast.CallExpr:
 		fn, ok := typeutil.Callee(info, e).(*types.Func)
-		return ok && fn.Signature().Recv() == nil && fn.Pkg() != nil && strings.HasPrefix(fn.Pkg().Path(), sdkProtoPrefix)
+		return ok && sdkConstructors[fn.Origin().FullName()]
 	case *ast.Ident:
 		switch obj := info.Uses[e].(type) {
 		case *types.Nil:
@@ -578,6 +588,8 @@ func (g *retryGuard) reference(id *ast.Ident, fn *types.Func, name string) {
 	switch {
 	case g.withRetry[fn] || fn == g.retryRead:
 		// checkRetryRefs reports these.
+	case fn.Pkg() == g.pkg.Types && isInterfaceMethod(fn) && isRPCShaped(fn):
+		g.report(id, "%s takes a method value of %s through a local interface outside retryRead", name, fn.Name())
 	case fn.Pkg() == g.pkg.Types:
 		g.visitLocal(id, fn, name)
 	case isSDKClientRPC(fn):
@@ -599,6 +611,10 @@ func (g *retryGuard) classify(c *ast.CallExpr, name string) {
 		switch {
 		case g.withRetry[callee] || callee == g.retryRead:
 			// checkRetryRefs checks these calls.
+		case callee.Pkg() == g.pkg.Types && isInterfaceMethod(callee) && isRPCShaped(callee):
+			// An SDK client can satisfy the interface, so the call may be an
+			// unretried RPC however the package's own types implement it.
+			g.report(c, "%s calls %s through a local interface; call the SDK method through retryRead", name, callee.Name())
 		case callee.Pkg() == g.pkg.Types:
 			g.visitLocal(c, callee, name)
 		case isSDKClientRPC(callee):
@@ -753,6 +769,26 @@ func returnsOnlySDKClients(fn *types.Func) bool {
 		}
 	}
 	return true
+}
+
+func isInterfaceMethod(fn *types.Func) bool {
+	recv := fn.Signature().Recv()
+	return recv != nil && types.IsInterface(recv.Type())
+}
+
+// isRPCShaped reports whether fn's last parameter is ...grpc.CallOption, which
+// only a gRPC method or a stand-in for one needs.
+func isRPCShaped(fn *types.Func) bool {
+	sig := fn.Signature()
+	if !sig.Variadic() {
+		return false
+	}
+	last, ok := sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice)
+	if !ok {
+		return false
+	}
+	named, ok := last.Elem().(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "google.golang.org/grpc" && named.Obj().Name() == "CallOption"
 }
 
 // isReadRPC reports whether an SDK RPC only reads. ResolveConfig resolves an
