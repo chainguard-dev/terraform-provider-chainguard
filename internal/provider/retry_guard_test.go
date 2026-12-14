@@ -374,10 +374,7 @@ func (g *retryGuard) findReplaceableStructs() {
 		if !tv.IsValue() {
 			continue
 		}
-		t := tv.Type
-		if p, ok := t.(*types.Pointer); ok {
-			t = p.Elem()
-		}
+		t := derefUnalias(tv.Type)
 		if _, anonymous := t.(*types.Struct); !anonymous {
 			continue
 		}
@@ -397,24 +394,27 @@ func (g *retryGuard) findReplaceableStructs() {
 			if tv, ok := info.Types[c.Fun]; !ok || !tv.IsType() {
 				return true
 			}
-			to := info.TypeOf(c)
-			if p, ok := to.(*types.Pointer); ok {
-				to = p.Elem()
-			}
-			named, ok := to.(*types.Named)
+			named, ok := derefUnalias(info.TypeOf(c)).(*types.Named)
 			if !ok {
 				return true
 			}
-			from := info.TypeOf(c.Args[0])
-			if p, ok := from.(*types.Pointer); ok {
-				from = p.Elem()
-			}
-			if !types.Identical(from, named) {
+			if !types.Identical(derefUnalias(info.TypeOf(c.Args[0])), named) {
 				g.replaceable[named] = true
 			}
 			return true
 		})
 	}
+}
+
+// derefUnalias strips aliases from t and from the type it points to, if it is
+// a pointer. A type assertion on an alias such as `type snapshot = struct{…}`
+// sees a *types.Alias, not the struct it stands for.
+func derefUnalias(t types.Type) types.Type {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		return types.Unalias(p.Elem())
+	}
+	return t
 }
 
 // unknownValue stands for an assigned value the guard can't establish. It is
@@ -610,12 +610,15 @@ func (g *retryGuard) constructed(e ast.Expr) bool {
 	return false
 }
 
-// trustedParam reports whether v is a parameter of a function of pkg that is
-// never reassigned and never has its address taken, the function is only ever
-// called directly, and every call passes a trusted client for it.
+// trustedParam reports whether v is a parameter of a package-level function of
+// pkg that is never reassigned and never has its address taken, the function is
+// only ever called directly, and every call passes a trusted client for it.
+//
+// A method's parameters are never trusted. A call through an interface can
+// reach the method, and the guard can't tell which calls do.
 func (g *retryGuard) trustedParam(v *types.Var) bool {
 	pos, ok := g.paramOf[v]
-	if !ok || len(g.assigns[v]) > 0 || g.addrTaken[v] || g.funcValues[pos.fn] || g.trusting[v] {
+	if !ok || pos.fn.Signature().Recv() != nil || len(g.assigns[v]) > 0 || g.addrTaken[v] || g.funcValues[pos.fn] || g.trusting[v] {
 		return false
 	}
 	sites := g.callSites[pos.fn]
@@ -625,15 +628,7 @@ func (g *retryGuard) trustedParam(v *types.Var) bool {
 	g.trusting[v] = true
 	defer delete(g.trusting, v)
 	for _, c := range sites {
-		i := pos.i
-		// A method expression such as T.m(recv, a, b) passes the receiver as
-		// its first argument.
-		if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
-			if s := g.pkg.TypesInfo.Selections[sel]; s != nil && s.Kind() == types.MethodExpr {
-				i++
-			}
-		}
-		if i >= len(c.Args) || !g.trustedClient(c.Args[i]) {
+		if pos.i >= len(c.Args) || !g.trustedClient(c.Args[pos.i]) {
 			return false
 		}
 	}
@@ -862,7 +857,7 @@ func returnsOnlySDKClients(fn *types.Func) bool {
 		return false
 	}
 	for v := range results.Variables() {
-		named, ok := v.Type().(*types.Named)
+		named, ok := types.Unalias(v.Type()).(*types.Named)
 		if !ok || !types.IsInterface(named) || named.Obj().Pkg() == nil ||
 			!strings.HasPrefix(named.Obj().Pkg().Path(), sdkProtoPrefix) {
 			return false
@@ -883,11 +878,13 @@ func isRPCShaped(fn *types.Func) bool {
 	if !sig.Variadic() {
 		return false
 	}
-	last, ok := sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice)
+	// A local alias such as `type callOption = grpc.CallOption` still matches
+	// the SDK's signature.
+	last, ok := types.Unalias(sig.Params().At(sig.Params().Len() - 1).Type()).(*types.Slice)
 	if !ok {
 		return false
 	}
-	named, ok := last.Elem().(*types.Named)
+	named, ok := types.Unalias(last.Elem()).(*types.Named)
 	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "google.golang.org/grpc" && named.Obj().Name() == "CallOption"
 }
 
@@ -903,7 +900,7 @@ func takesContext(fn *types.Func) bool {
 	if params.Len() == 0 {
 		return false
 	}
-	named, ok := params.At(0).Type().(*types.Named)
+	named, ok := types.Unalias(params.At(0).Type()).(*types.Named)
 	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "context" && named.Obj().Name() == "Context"
 }
 

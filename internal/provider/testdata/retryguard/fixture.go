@@ -357,3 +357,59 @@ func (b *convertedBase) setup(conn *grpc.ClientConn) {
 func (b *convertedBase) Read(ctx context.Context) {
 	_, _ = retryRead(ctx, "get role", b.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
 }
+
+// ifaceReader's method gets a genuine client through a direct call and a
+// wrapper through roleReader. Go dispatches both to the same method.
+type ifaceReader struct{}
+
+func (ifaceReader) readRole(ctx context.Context, roles iamv2.RolesServiceClient) {
+	_, _ = retryRead(ctx, "get role", roles.GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type roleReader interface {
+	readRole(context.Context, iamv2.RolesServiceClient)
+}
+
+type interfaceCall struct{ base }
+
+func (r *interfaceCall) Read(ctx context.Context) {
+	ifaceReader{}.readRole(ctx, r.c.RolesService())
+	var reader roleReader = ifaceReader{}
+	reader.readRole(ctx, writingRoles{r.c.RolesService()})
+}
+
+// snapshot is an alias for an anonymous struct, so a snapshot value is
+// assignable to aliasedBase.
+type snapshot = struct {
+	c iamv2.Clients
+	s bool
+}
+
+type aliasedBase struct {
+	c iamv2.Clients
+	s bool
+}
+
+func (b *aliasedBase) setup(conn *grpc.ClientConn) {
+	b.c = iamv2.NewClientsFromConnection(conn)
+	*b = snapshot{c: fakeClients{}}
+}
+
+func (b *aliasedBase) Read(ctx context.Context) {
+	_, _ = retryRead(ctx, "get role", b.c.RolesService().GetRole, getRoleReq) // want "no SDK constructor"
+}
+
+type callOption = grpc.CallOption
+
+// aliasedGetter spells the SDK's option type through an alias, and an SDK
+// RolesServiceClient still satisfies it.
+type aliasedGetter interface {
+	GetRole(context.Context, *iamv2.GetRoleRequest, ...callOption) (*iamv2.Role, error)
+}
+
+type aliasIface struct{ base }
+
+func (r *aliasIface) Read(ctx context.Context) {
+	var g aliasedGetter = r.c.RolesService()
+	_, _ = g.GetRole(ctx, getRoleReq) // want "through a local interface"
+}
