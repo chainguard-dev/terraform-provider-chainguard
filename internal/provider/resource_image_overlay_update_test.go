@@ -139,11 +139,71 @@ func TestImageOverlayResource_update(t *testing.T) {
 		}},
 		want: configModel("renamed", `{"environment":{"TZ":"Europe/Paris"}}`),
 	}, {
-		// No onUpdate: the mock fails the test if UpdateOverlay is called.
-		name:  "packages to equivalent config sends nothing",
+		// In packages mode state holds only the package list, so the
+		// live config may have more; switching to config always sends it.
+		name:  "packages to equivalent config still sends the config",
 		state: packagesModel("base", "curl"),
 		plan:  configModel("base", `{"contents": {"packages": ["curl"]}}`),
-		want:  configModel("base", `{"contents": {"packages": ["curl"]}}`),
+		onUpdate: []test.On[*registry.UpdateOverlayRequest, *registry.Overlay]{{
+			Given: &registry.UpdateOverlayRequest{
+				Overlay:    &registry.Overlay{Uid: overlayID, Name: "base", Config: contents("curl")},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"config"}},
+			},
+			Result: &registry.Overlay{Uid: overlayID, Name: "base", Config: contents("curl")},
+		}},
+		want: configModel("base", `{"contents": {"packages": ["curl"]}}`),
+	}, {
+		// No onUpdate: the mock fails the test if UpdateOverlay is called.
+		name:  "config to equivalent packages sends nothing",
+		state: configModel("base", `{"contents": {"packages": ["curl"]}}`),
+		plan:  packagesModel("base", "curl"),
+		want:  packagesModel("base", "curl"),
+	}, {
+		// No onUpdate: the mock fails the test if UpdateOverlay is called.
+		name:  "reformatted config sends nothing",
+		state: configModel("base", `{"environment":{"TZ":"UTC","LANG":"C"}}`),
+		plan:  configModel("base", "{\n  \"environment\": {\"LANG\": \"C\", \"TZ\": \"UTC\"}\n}"),
+		want:  configModel("base", "{\n  \"environment\": {\"LANG\": \"C\", \"TZ\": \"UTC\"}\n}"),
+	}, {
+		// No onUpdate: an invalid config never reaches the API.
+		name:    "invalid plan config keeps prior state",
+		state:   configModel("base", `{"environment":{"TZ":"UTC"}}`),
+		plan:    configModel("base", `{"environment":`),
+		want:    configModel("base", `{"environment":{"TZ":"UTC"}}`),
+		wantErr: true,
+	}, {
+		// Only the masked name is checked: the stored config having
+		// fields packages can't express is not a failed rename.
+		name:  "rename of packages overlay with richer live config succeeds",
+		state: packagesModel("base", "curl"),
+		plan:  packagesModel("renamed", "curl"),
+		onUpdate: []test.On[*registry.UpdateOverlayRequest, *registry.Overlay]{{
+			Given: &registry.UpdateOverlayRequest{
+				Overlay:    &registry.Overlay{Uid: overlayID, Name: "renamed", Config: contents("curl")},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"name"}},
+			},
+			Result: &registry.Overlay{Uid: overlayID, Name: "renamed", Config: &registry.CustomOverlay{
+				Contents:    &registry.CustomOverlay_ImageContents{Packages: []string{"curl"}},
+				Environment: map[string]string{"TZ": "UTC"},
+			}},
+		}},
+		want: packagesModel("renamed", "curl"),
+	}, {
+		// packages mode compares only the package list in the response.
+		name:  "packages change with extra fields in the response succeeds",
+		state: packagesModel("base", "curl"),
+		plan:  packagesModel("base", "curl", "jq"),
+		onUpdate: []test.On[*registry.UpdateOverlayRequest, *registry.Overlay]{{
+			Given: &registry.UpdateOverlayRequest{
+				Overlay:    &registry.Overlay{Uid: overlayID, Name: "base", Config: contents("curl", "jq")},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"config"}},
+			},
+			Result: &registry.Overlay{Uid: overlayID, Name: "base", Config: &registry.CustomOverlay{
+				Contents:    &registry.CustomOverlay_ImageContents{Packages: []string{"curl", "jq"}},
+				Annotations: map[string]string{"owner": "team"},
+			}},
+		}},
+		want: packagesModel("base", "curl", "jq"),
 	}, {
 		name:  "API error keeps prior state",
 		state: packagesModel("base", "curl"),

@@ -163,6 +163,8 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 		return
 	}
 
+	// For ALL and VARIANT an empty list counts as set: the API stores no
+	// tags, Read renders that as null, and [] would then diff on every plan.
 	hasTags := !sel.Tags.IsNull() && len(sel.Tags.Elements()) > 0
 	hasVariant := !sel.VariantType.IsNull()
 
@@ -177,7 +179,7 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 				"invalid tag selector", "variant_type must be unset when kind=EXACT.")
 		}
 	case "ALL":
-		if hasTags {
+		if !sel.Tags.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("tags"),
 				"invalid tag selector", "tags must be unset when kind=ALL.")
 		}
@@ -190,7 +192,7 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("variant_type"),
 				"invalid tag selector", "kind=VARIANT requires variant_type.")
 		}
-		if hasTags {
+		if !sel.Tags.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("tags"),
 				"invalid tag selector", "tags must be unset when kind=VARIANT.")
 		}
@@ -297,8 +299,9 @@ func (r *imageOverlayBindingResource) Update(ctx context.Context, req resource.U
 }
 
 // update changes the binding's tag selector in place and returns the
-// model to record: plan when the change went through, and state when
-// there was nothing to send or the call failed.
+// model to record: plan when there was nothing to send or the change
+// went live, the server's binding when the API returned it without the
+// change, and state when the call failed.
 func (r *imageOverlayBindingResource) update(ctx context.Context, plan, state imageOverlayBindingResourceModel) (imageOverlayBindingResourceModel, diag.Diagnostics) {
 	sel, diags := tagSelectorProto(ctx, plan.TagSelector)
 	if diags.HasError() {
@@ -310,15 +313,34 @@ func (r *imageOverlayBindingResource) update(ctx context.Context, plan, state im
 		return plan, diags
 	}
 
-	if _, err := r.prov.clientV2.Registry().OverlayBindingsService().UpdateOverlayBinding(ctx, &regv2.UpdateOverlayBindingRequest{
+	binding, err := r.prov.clientV2.Registry().OverlayBindingsService().UpdateOverlayBinding(ctx, &regv2.UpdateOverlayBindingRequest{
 		OverlayBinding: &regv2.OverlayBinding{
 			Uid:         state.ID.ValueString(),
 			TagSelector: sel,
 		},
 		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"tag_selector"}},
-	}); err != nil {
+	})
+	if err != nil {
 		diags.Append(errorToDiagnostic(err, fmt.Sprintf("failed to update image overlay binding %q", state.ID.ValueString())))
 		return state, diags
+	}
+
+	// As with overlays, a successful call that returns a different
+	// selector did not apply the change. Record what the API returned
+	// so the next plan shows the change again.
+	if !proto.Equal(binding.GetTagSelector(), sel) {
+		live := state
+		obj, d := tagSelectorObject(ctx, binding.GetTagSelector())
+		diags.Append(d...)
+		if d.HasError() {
+			return state, diags
+		}
+		live.TagSelector = obj
+		diags.AddError("image overlay binding update not applied",
+			fmt.Sprintf("The API accepted the update to image overlay binding %q but returned it without the requested tag_selector. "+
+				"Another client may have changed the binding at the same time, or the change may be waiting for approval. "+
+				"The Terraform state records the binding as the API returned it, so the next plan shows the change again.", state.ID.ValueString()))
+		return live, diags
 	}
 	return plan, diags
 }

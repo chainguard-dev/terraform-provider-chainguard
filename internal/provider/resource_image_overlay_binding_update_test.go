@@ -137,6 +137,21 @@ func TestImageOverlayBindingResource_update(t *testing.T) {
 		}},
 		want:    model("EXACT", []string{"latest"}, ""),
 		wantErr: true,
+	}, {
+		// A successful call that returns a different selector did not
+		// apply the change: record what the API returned and fail.
+		name:  "unapplied selector records the returned one and fails",
+		state: model("EXACT", []string{"latest"}, ""),
+		plan:  model("EXACT", []string{"latest", "1.2"}, ""),
+		onUpdate: []test.On[*registry.UpdateOverlayBindingRequest, *registry.OverlayBinding]{{
+			Given: &registry.UpdateOverlayBindingRequest{
+				OverlayBinding: &registry.OverlayBinding{Uid: bindingID, TagSelector: exact("latest", "1.2")},
+				UpdateMask:     &fieldmaskpb.FieldMask{Paths: []string{"tag_selector"}},
+			},
+			Result: &registry.OverlayBinding{Uid: bindingID, TagSelector: exact("latest")},
+		}},
+		want:    model("EXACT", []string{"latest"}, ""),
+		wantErr: true,
 	}} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := slogtest.Context(t)

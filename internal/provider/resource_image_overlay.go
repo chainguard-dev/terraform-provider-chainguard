@@ -8,6 +8,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
@@ -81,7 +83,7 @@ func (r *imageOverlayResource) ConfigValidators(context.Context) []resource.Conf
 // Schema defines the schema for the resource.
 func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. In an organization that requires approval for overlay changes, an update is submitted as a proposal: the apply reports an error, and the change goes live once the proposal is approved.",
+		Description: "A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. If the API accepts an update without applying it, for example when the organization requires approval for overlay changes, the apply reports an error and the state keeps the overlay as the API returned it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:   "The UIDP of this overlay.",
@@ -104,7 +106,8 @@ func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"packages": schema.ListAttribute{
-				Description: "Packages to append to images the overlay is bound to. Exactly one of packages or config must be set.",
+				Description: "Packages to append to images the overlay is bound to. Exactly one of packages or config must be set. " +
+					"Changing packages replaces the overlay's whole stored config, so other config fields set outside Terraform, such as environment or annotations, are removed. Use config to manage those.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators: []validator.List{
@@ -112,8 +115,9 @@ func (r *imageOverlayResource) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"config": schema.StringAttribute{
-				Description: "A json-encoded Custom Assembly overlay configuration, the same CustomOverlay shape as an image repo's custom_overlay: contents (packages, runtime_repositories, runtime_keyring), environment, annotations, accounts, and certificates. Exactly one of packages or config must be set.",
-				Optional:    true,
+				Description: "A json-encoded Custom Assembly overlay configuration, the same CustomOverlay shape as an image repo's custom_overlay: contents (packages, runtime_repositories, runtime_keyring), environment, annotations, accounts, and certificates. Exactly one of packages or config must be set. " +
+					"Content is compared semantically at apply time: reformatting the json still shows as an update in the plan, but sends nothing to the API.",
+				Optional: true,
 				Validators: []validator.String{
 					validators.ValidateStringFuncs(validOverlayConfigValue),
 				},
@@ -298,10 +302,14 @@ func (r *imageOverlayResource) update(ctx context.Context, plan, state imageOver
 	if plan.Name.ValueString() != state.Name.ValueString() {
 		paths = append(paths, "name")
 	}
-	// Compare content semantically: moving between packages and an
-	// equivalent config, or reformatting the json, changes nothing on
-	// the server and should not cut a new overlay revision.
-	if prior, d := overlayConfigFromModel(ctx, state); d.HasError() || !proto.Equal(prior, config) {
+	// Compare content semantically: reformatting the json, or moving
+	// from config to equivalent packages, changes nothing on the server
+	// and should not cut a new overlay revision. Moving from packages to
+	// config always sends the config: in packages mode state holds only
+	// the package list, so the live config may have other fields that
+	// the new config drops.
+	switchToConfig := state.Config.IsNull() && !plan.Config.IsNull()
+	if prior, d := overlayConfigFromModel(ctx, state); switchToConfig || d.HasError() || !proto.Equal(prior, config) {
 		paths = append(paths, "config")
 	}
 	if len(paths) == 0 {
@@ -323,20 +331,47 @@ func (r *imageOverlayResource) update(ctx context.Context, plan, state imageOver
 		return state, diags
 	}
 
-	// An organization that requires approval turns the update into a
-	// proposal: the call succeeds but returns the live overlay, which
-	// still has its previous content.
-	if overlay.GetName() != plan.Name.ValueString() || !proto.Equal(overlay.GetConfig(), config) {
+	// The call can succeed without applying the change, for example
+	// when the organization requires approval for overlay changes: the
+	// response is then the live overlay. Check only the masked fields,
+	// in the form the user manages them. A rename leaves the stored
+	// config alone, and in packages mode only the package list is
+	// managed, so comparing the whole returned config would report a
+	// rename that went live as not applied.
+	// TODO: use the proposed revision once a released SDK exposes it.
+	if missing := unappliedOverlayFields(overlay, plan, config, paths); len(missing) > 0 {
 		live := state
 		diags.Append(overlayToModel(ctx, overlay, &live)...)
 		diags.AddError("image overlay update not applied",
-			fmt.Sprintf("The API accepted the update to image overlay %q but returned it without the requested changes. "+
-				"If the organization requires approval for overlay changes, the update was submitted as a proposal and goes live once it is approved. "+
-				"Otherwise another client changed the overlay at the same time. "+
-				"The Terraform state records the live overlay, so the next plan shows the change again.", state.ID.ValueString()))
+			fmt.Sprintf("The API accepted the update to image overlay %q but returned it without the requested change to %s. "+
+				"If the organization requires approval for overlay changes, the change may be waiting for approval. "+
+				"Otherwise another client may have changed the overlay at the same time. "+
+				"The Terraform state records the overlay as the API returned it, so the next plan shows the change again.",
+				state.ID.ValueString(), strings.Join(missing, " and ")))
 		return live, diags
 	}
 	return plan, diags
+}
+
+// unappliedOverlayFields returns the masked attributes that the returned
+// overlay does not carry as planned.
+func unappliedOverlayFields(overlay *regv2.Overlay, plan imageOverlayResourceModel, config *regv2.CustomOverlay, paths []string) []string {
+	var missing []string
+	if slices.Contains(paths, "name") && overlay.GetName() != plan.Name.ValueString() {
+		missing = append(missing, "name")
+	}
+	if !slices.Contains(paths, "config") {
+		return missing
+	}
+	if plan.Config.IsNull() {
+		// packages mode manages only the package list.
+		if !slices.Equal(overlay.GetConfig().GetContents().GetPackages(), config.GetContents().GetPackages()) {
+			missing = append(missing, "packages")
+		}
+	} else if !proto.Equal(overlay.GetConfig(), config) {
+		missing = append(missing, "config")
+	}
+	return missing
 }
 
 // Delete deletes the resource and removes the Terraform state on success.
