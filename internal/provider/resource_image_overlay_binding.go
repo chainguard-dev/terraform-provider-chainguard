@@ -16,7 +16,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -25,6 +24,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	regv2 "chainguard.dev/sdk/proto/chainguard/platform/registry/v2beta1"
 	"chainguard.dev/sdk/uidp"
@@ -75,9 +76,9 @@ func (r *imageOverlayBindingResource) Metadata(_ context.Context, req resource.M
 func (r *imageOverlayBindingResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Binds a chainguard_image_overlay to an image repo under a tag selector.",
-		// NB: There is no binding update method so all attributes must
-		// have a RequiresReplace PlanModifier. The API workflow is
-		// delete-and-recreate.
+		// NB: tag_selector is the only field the API can update. The repo
+		// and the overlay reference are immutable, so changing either one
+		// replaces the binding.
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:   "The UIDP of this overlay binding.",
@@ -105,8 +106,8 @@ func (r *imageOverlayBindingResource) Schema(_ context.Context, _ resource.Schem
 			"tag_selector": schema.SingleNestedBlock{
 				Description: "Selects which tags on the repo the overlay applies to. " +
 					"When bindings of different kinds match a tag, they layer in fixed precedence: ALL, then VARIANT, then EXACT. " +
-					"An overlay can be bound to a given repo only once.",
-				PlanModifiers: []planmodifier.Object{objectplanmodifier.RequiresReplace()},
+					"An overlay can be bound to a given repo only once. " +
+					"Changing the selector updates the binding in place.",
 				Attributes: map[string]schema.Attribute{
 					"kind": schema.StringAttribute{
 						Description: "The matching mode: EXACT (tags listed in `tags`), ALL (every tag), " +
@@ -162,6 +163,8 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 		return
 	}
 
+	// For ALL and VARIANT an empty list counts as set: the API stores no
+	// tags, Read renders that as null, and [] would then diff on every plan.
 	hasTags := !sel.Tags.IsNull() && len(sel.Tags.Elements()) > 0
 	hasVariant := !sel.VariantType.IsNull()
 
@@ -176,7 +179,7 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 				"invalid tag selector", "variant_type must be unset when kind=EXACT.")
 		}
 	case "ALL":
-		if hasTags {
+		if !sel.Tags.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("tags"),
 				"invalid tag selector", "tags must be unset when kind=ALL.")
 		}
@@ -189,7 +192,7 @@ func (r *imageOverlayBindingResource) ValidateConfig(ctx context.Context, req re
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("variant_type"),
 				"invalid tag selector", "kind=VARIANT requires variant_type.")
 		}
-		if hasTags {
+		if !sel.Tags.IsNull() {
 			resp.Diagnostics.AddAttributeError(path.Root("tag_selector").AtName("tags"),
 				"invalid tag selector", "tags must be unset when kind=VARIANT.")
 		}
@@ -279,9 +282,67 @@ func (r *imageOverlayBindingResource) Read(ctx context.Context, req resource.Rea
 }
 
 // Update updates the resource and sets the updated Terraform state on success.
-func (r *imageOverlayBindingResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// All attributes require replacement, so this is never invoked.
-	resp.Diagnostics.AddError("update unsupported", "Updating an image overlay binding is not supported; bindings are replaced.")
+func (r *imageOverlayBindingResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state imageOverlayBindingResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	tflog.Info(ctx, fmt.Sprintf("update image overlay binding request: %s", state.ID))
+
+	// update returns the state to record even when it fails, so a
+	// failed call leaves the previous selector in state.
+	next, diags := r.update(ctx, plan, state)
+	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// update changes the binding's tag selector in place and returns the
+// model to record: plan when there was nothing to send or the change
+// went live, the server's binding when the API returned it without the
+// change, and state when the call failed.
+func (r *imageOverlayBindingResource) update(ctx context.Context, plan, state imageOverlayBindingResourceModel) (imageOverlayBindingResourceModel, diag.Diagnostics) {
+	sel, diags := tagSelectorProto(ctx, plan.TagSelector)
+	if diags.HasError() {
+		return state, diags
+	}
+	// repo_id and overlay_id force replacement, so the selector is the
+	// only thing that can differ here.
+	if prior, d := tagSelectorProto(ctx, state.TagSelector); !d.HasError() && proto.Equal(prior, sel) {
+		return plan, diags
+	}
+
+	binding, err := r.prov.clientV2.Registry().OverlayBindingsService().UpdateOverlayBinding(ctx, &regv2.UpdateOverlayBindingRequest{
+		OverlayBinding: &regv2.OverlayBinding{
+			Uid:         state.ID.ValueString(),
+			TagSelector: sel,
+		},
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"tag_selector"}},
+	})
+	if err != nil {
+		diags.Append(errorToDiagnostic(err, fmt.Sprintf("failed to update image overlay binding %q", state.ID.ValueString())))
+		return state, diags
+	}
+
+	// As with overlays, a successful call that returns a different
+	// selector did not apply the change. Record what the API returned
+	// so the next plan shows the change again.
+	if !proto.Equal(binding.GetTagSelector(), sel) {
+		live := state
+		obj, d := tagSelectorObject(ctx, binding.GetTagSelector())
+		diags.Append(d...)
+		if d.HasError() {
+			return state, diags
+		}
+		live.TagSelector = obj
+		diags.AddError("image overlay binding update not applied",
+			fmt.Sprintf("The API accepted the update to image overlay binding %q but returned it without the requested tag_selector. "+
+				"Another client may have changed the binding at the same time, or the change may be waiting for approval. "+
+				"The Terraform state records the binding as the API returned it, so the next plan shows the change again.", state.ID.ValueString()))
+		return live, diags
+	}
+	return plan, diags
 }
 
 // Delete deletes the resource and removes the Terraform state on success.

@@ -3,12 +3,12 @@
 page_title: "chainguard_image_overlay Resource - terraform-provider-chainguard"
 subcategory: ""
 description: |-
-  A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding.
+  A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. If the API accepts an update without applying it, for example when the organization requires approval for overlay changes, the apply reports an error and the state keeps the overlay as the API returned it.
 ---
 
 # chainguard_image_overlay (Resource)
 
-A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding.
+A named, reusable Custom Assembly overlay, attached to image repos with chainguard_image_overlay_binding. Changes to name, packages and config apply in place, so the overlay keeps its ID and its bindings. If the API accepts an update without applying it, for example when the organization requires approval for overlay changes, the apply reports an error and the state keeps the overlay as the API returned it.
 
 ## Example Usage
 
@@ -63,8 +63,8 @@ resource "chainguard_image_overlay" "full_example" {
 
 ### Optional
 
-- `config` (String) A json-encoded Custom Assembly overlay configuration, the same CustomOverlay shape as an image repo's custom_overlay: contents (packages, runtime_repositories, runtime_keyring), environment, annotations, accounts, and certificates. Exactly one of packages or config must be set.
-- `packages` (List of String) Packages to append to images the overlay is bound to. Exactly one of packages or config must be set.
+- `config` (String) A json-encoded Custom Assembly overlay configuration, the same CustomOverlay shape as an image repo's custom_overlay: contents (packages, runtime_repositories, runtime_keyring), environment, annotations, accounts, and certificates. Exactly one of packages or config must be set. Content is compared semantically at apply time: reformatting the json still shows as an update in the plan, but sends nothing to the API.
+- `packages` (List of String) Packages to append to images the overlay is bound to. Exactly one of packages or config must be set. Changing packages replaces the overlay's whole stored config, so other config fields set outside Terraform, such as environment or annotations, are removed. Use config to manage those.
 
 ### Read-Only
 
