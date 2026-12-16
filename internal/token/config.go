@@ -28,6 +28,11 @@ type LoginConfig struct {
 	// IdentityToken is a path to an OIDC token, or literal identity token.
 	IdentityToken string
 
+	// IgnoredHCPToken says why the provider ignored an HCP Terraform
+	// workload identity token, or is empty if it ignored none. The provider
+	// adds it to a login failure, so users see it without TF_LOG.
+	IgnoredHCPToken string
+
 	// Issuer is the URL of the Chainguard token issuer.
 	Issuer string
 

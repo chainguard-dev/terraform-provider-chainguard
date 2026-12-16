@@ -331,8 +331,9 @@ func (p *Provider) Configure(ctx context.Context, req provider.ConfigureRequest,
 			// Resolve the OIDC token by source precedence: TF_CHAINGUARD_IDENTITY_TOKEN
 			// env > ambient credentials > login_options.identity_token > HCP Terraform
 			// workload identity token (all allowed empty).
-			identityToken, err := token.ResolveIdentityToken(ctx, cfg.Issuer, lo.IdentityToken.ValueString())
+			identityToken, ignoredHCPToken, err := token.ResolveIdentityToken(ctx, cfg.Issuer, lo.IdentityToken.ValueString())
 			cfg.IdentityToken = identityToken
+			cfg.IgnoredHCPToken = ignoredHCPToken
 			if err != nil {
 				tflog.Error(ctx, fmt.Sprintf("failed to get identity token from ambient credentials: %s", err.Error()))
 			}
@@ -404,6 +405,13 @@ func (pd *providerData) setupClient(ctx context.Context) error {
 	var cred credentials.PerRPCCredentials
 	if !pd.proxyAuth {
 		if _, err := token.Get(ctx, pd.loginConfig, false /* forceRefresh */); err != nil {
+			// An ignored HCP Terraform token, not console_api, is the likely
+			// cause, so say so instead of pointing at console_api.
+			if pd.loginConfig.IgnoredHCPToken != "" {
+				return fmt.Errorf("failed to retrieve token for audience %q: the provider ignored the HCP Terraform workload identity token.\n"+
+					"%s\n"+
+					"Logging in without it failed: %s", pd.loginConfig.Audience, pd.loginConfig.IgnoredHCPToken, err.Error())
+			}
 			return fmt.Errorf("failed to retrieve token. Either no token was found for audience %q or there was an error reading it.\n"+
 				"Please check the value of \"chainguard.console_api\" in your Terraform provider configuration: %s", pd.loginConfig.Audience, err.Error())
 		}

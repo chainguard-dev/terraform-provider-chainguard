@@ -136,7 +136,8 @@ func TestIdentityTokenForExchange(t *testing.T) {
 // TestResolveIdentityTokenHCPTerraform verifies that the HCP Terraform workload
 // identity token is used only when no other token source is configured, that
 // the tagged Chainguard token wins over the untagged one, and that the untagged
-// token is used only when its audience is the Chainguard issuer.
+// token is used only when its audience is the Chainguard issuer. When every HCP
+// Terraform token is ignored, it also verifies the reason returned for each.
 func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 	// Clear the real github-actions provider's variables so that only the
 	// fake provider decides whether ambient credentials are enabled.
@@ -148,6 +149,8 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 	untaggedForOtherTool := fakeIDToken("https://vault.example.test")
 	taggedForChainguard := fakeIDToken(issuer)
 	taggedForOtherTool := fakeIDToken("https://vault.example.test")
+	untaggedOtherToolReason := `ignoring TFC_WORKLOAD_IDENTITY_TOKEN: its audience [https://vault.example.test] does not include "https://issuer.example.test"; set TFC_WORKLOAD_IDENTITY_AUDIENCE to "https://issuer.example.test"`
+	taggedOtherToolReason := `ignoring TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD: its audience [https://vault.example.test] does not include "https://issuer.example.test"; set TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD to "https://issuer.example.test"`
 
 	tests := map[string]struct {
 		envToken      string // TF_CHAINGUARD_IDENTITY_TOKEN
@@ -156,18 +159,21 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 		hcpToken      string // TFC_WORKLOAD_IDENTITY_TOKEN
 		hcpTagged     string // TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD
 		want          string
+		wantIgnored   string // why the HCP Terraform token was ignored
 	}{
 		"untagged token used when its audience is the issuer": {
 			hcpToken: untaggedForChainguard,
 			want:     untaggedForChainguard,
 		},
 		"untagged token for another audience is ignored": {
-			hcpToken: untaggedForOtherTool,
-			want:     "",
+			hcpToken:    untaggedForOtherTool,
+			want:        "",
+			wantIgnored: untaggedOtherToolReason,
 		},
 		"untagged token that isn't a JWT is ignored": {
-			hcpToken: "not-a-jwt",
-			want:     "",
+			hcpToken:    "not-a-jwt",
+			want:        "",
+			wantIgnored: `ignoring TFC_WORKLOAD_IDENTITY_TOKEN: its audience [] does not include "https://issuer.example.test"; set TFC_WORKLOAD_IDENTITY_AUDIENCE to "https://issuer.example.test"`,
 		},
 		"tagged token wins over untagged": {
 			hcpToken:  untaggedForChainguard,
@@ -175,8 +181,15 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 			want:      taggedForChainguard,
 		},
 		"tagged token for another audience is ignored": {
-			hcpTagged: taggedForOtherTool,
-			want:      "",
+			hcpTagged:   taggedForOtherTool,
+			want:        "",
+			wantIgnored: taggedOtherToolReason,
+		},
+		"both tokens for another audience are ignored": {
+			hcpToken:    untaggedForOtherTool,
+			hcpTagged:   taggedForOtherTool,
+			want:        "",
+			wantIgnored: taggedOtherToolReason + "\n" + untaggedOtherToolReason,
 		},
 		"tagged token for another audience falls through to untagged": {
 			hcpToken:  untaggedForChainguard,
@@ -184,12 +197,18 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 			want:      untaggedForChainguard,
 		},
 		"tagged token that isn't a JWT is ignored": {
-			hcpTagged: "not-a-jwt",
-			want:      "",
+			hcpTagged:   "not-a-jwt",
+			want:        "",
+			wantIgnored: `ignoring TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD: its audience [] does not include "https://issuer.example.test"; set TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD to "https://issuer.example.test"`,
 		},
 		"configured identity_token wins over HCP Terraform token": {
 			identityToken: "configured-token",
 			hcpTagged:     taggedForChainguard,
+			want:          "configured-token",
+		},
+		"configured identity_token wins over an ignored HCP Terraform token": {
+			identityToken: "configured-token",
+			hcpToken:      untaggedForOtherTool,
 			want:          "configured-token",
 		},
 		"TF_CHAINGUARD_IDENTITY_TOKEN wins over HCP Terraform token": {
@@ -216,12 +235,15 @@ func TestResolveIdentityTokenHCPTerraform(t *testing.T) {
 			testProvider.token = "fresh-ambient-token"
 			testProvider.err = nil
 
-			got, err := ResolveIdentityToken(context.Background(), issuer, tc.identityToken)
+			got, ignored, err := ResolveIdentityToken(context.Background(), issuer, tc.identityToken)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if got != tc.want {
 				t.Errorf("got %q, want %q", got, tc.want)
+			}
+			if ignored != tc.wantIgnored {
+				t.Errorf("got ignored %q, want %q", ignored, tc.wantIgnored)
 			}
 		})
 	}
@@ -358,7 +380,7 @@ func TestExchangeAmbientRefreshTargetsSessionIdentity(t *testing.T) {
 	}
 
 	// Route the next refresh through the ambient OIDC exchange (as Configure would).
-	idToken, err := ResolveIdentityToken(ctx, cfg.Issuer, "")
+	idToken, _, err := ResolveIdentityToken(ctx, cfg.Issuer, "")
 	if err != nil || idToken == "" {
 		t.Skipf("no ambient OIDC token available: err=%v", err)
 	}

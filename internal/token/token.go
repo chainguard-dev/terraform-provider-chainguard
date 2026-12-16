@@ -230,16 +230,22 @@ func exchangeRefreshToken(ctx context.Context, cfg LoginConfig) (cgToken string,
 // every call, so reusing this at refresh time re-mints rather than reusing a
 // possibly-expired token. It is the single source of precedence shared by
 // provider Configure and refresh.
-func ResolveIdentityToken(ctx context.Context, issuer, fallback string) (string, error) {
+//
+// ignoredHCPToken says why an HCP Terraform workload identity token was
+// ignored. It is empty unless no other source supplied a token and the
+// provider ignored every HCP Terraform token it found.
+func ResolveIdentityToken(ctx context.Context, issuer, fallback string) (token, ignoredHCPToken string, err error) {
 	switch {
 	case os.Getenv("TF_CHAINGUARD_IDENTITY_TOKEN") != "":
-		return os.Getenv("TF_CHAINGUARD_IDENTITY_TOKEN"), nil
+		return os.Getenv("TF_CHAINGUARD_IDENTITY_TOKEN"), "", nil
 	case providers.Enabled(ctx):
-		return providers.Provide(ctx, issuer)
+		tok, err := providers.Provide(ctx, issuer)
+		return tok, "", err
 	case fallback != "":
-		return fallback, nil
+		return fallback, "", nil
 	default:
-		return hcpTerraformIdentityToken(ctx, issuer), nil
+		tok, ignored := hcpTerraformIdentityToken(ctx, issuer)
+		return tok, ignored, nil
 	}
 }
 
@@ -260,35 +266,45 @@ func ResolveIdentityToken(ctx context.Context, issuer, fallback string) (string,
 // can change. Without the check, the provider could send a credential to a
 // service it wasn't minted for. A tagged token that fails the check falls
 // through to the untagged one.
-func hcpTerraformIdentityToken(ctx context.Context, issuer string) string {
-	tagged := hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD", "TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD")
+//
+// When it returns no token, ignored says why it ignored each token it found,
+// one per line, or is empty if it found none.
+func hcpTerraformIdentityToken(ctx context.Context, issuer string) (token, ignored string) {
+	tagged, taggedIgnored := hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN_CHAINGUARD", "TFC_WORKLOAD_IDENTITY_AUDIENCE_CHAINGUARD")
 	if tagged != "" {
-		return tagged
+		return tagged, ""
 	}
-	return hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN", "TFC_WORKLOAD_IDENTITY_AUDIENCE")
+	untagged, untaggedIgnored := hcpTokenForIssuer(ctx, issuer, "TFC_WORKLOAD_IDENTITY_TOKEN", "TFC_WORKLOAD_IDENTITY_AUDIENCE")
+	if untagged != "" {
+		return untagged, ""
+	}
+	// Either reason may be empty; TrimSpace drops the separator then.
+	return "", strings.TrimSpace(taggedIgnored + "\n" + untaggedIgnored)
 }
 
 // hcpTokenForIssuer returns the token in tokenVar if its audience includes
 // issuer. Otherwise it logs a warning naming audienceVar, the workspace
-// variable that sets the token's audience, and returns "".
-func hcpTokenForIssuer(ctx context.Context, issuer, tokenVar, audienceVar string) string {
+// variable that sets the token's audience, and returns that warning as
+// ignored.
+func hcpTokenForIssuer(ctx context.Context, issuer, tokenVar, audienceVar string) (token, ignored string) {
 	tok := os.Getenv(tokenVar)
 	if tok == "" {
-		return ""
+		return "", ""
 	}
 	audiences, err := auth.ExtractAudiences(tok)
 	if err != nil || !slices.Contains(audiences, issuer) {
-		tflog.Warn(ctx, fmt.Sprintf("ignoring %s: its audience %v does not include %q; set %s to %q",
-			tokenVar, audiences, issuer, audienceVar, issuer))
-		return ""
+		ignored = fmt.Sprintf("ignoring %s: its audience %v does not include %q; set %s to %q",
+			tokenVar, audiences, issuer, audienceVar, issuer)
+		tflog.Warn(ctx, ignored)
+		return "", ignored
 	}
-	return tok
+	return tok, ""
 }
 
 // identityTokenForExchange resolves the OIDC token to exchange on refresh, falling
 // back to the configured token (the captured one) if re-minting fails.
 func identityTokenForExchange(ctx context.Context, cfg LoginConfig) string {
-	tok, err := ResolveIdentityToken(ctx, cfg.Issuer, cfg.IdentityToken)
+	tok, _, err := ResolveIdentityToken(ctx, cfg.Issuer, cfg.IdentityToken)
 	if err != nil {
 		tflog.Warn(ctx, fmt.Sprintf("failed to re-mint ambient identity token, reusing configured token: %v", err))
 		return cfg.IdentityToken
