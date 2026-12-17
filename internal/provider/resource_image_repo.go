@@ -23,11 +23,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	registry "chainguard.dev/sdk/proto/platform/registry/v1"
 	"chainguard.dev/sdk/uidp"
 	"chainguard.dev/sdk/validation"
+	"github.com/chainguard-dev/terraform-provider-chainguard/internal/protoutil"
 	"github.com/chainguard-dev/terraform-provider-chainguard/internal/validators"
 )
 
@@ -36,6 +39,7 @@ var (
 	_ resource.Resource                = &imageRepoResource{}
 	_ resource.ResourceWithConfigure   = &imageRepoResource{}
 	_ resource.ResourceWithImportState = &imageRepoResource{}
+	_ resource.ResourceWithModifyPlan  = &imageRepoResource{}
 )
 
 // NewImageRepoResource is a helper function to simplify the provider implementation.
@@ -56,6 +60,10 @@ type imageRepoResourceModel struct {
 	Readme      types.String `tfsdk:"readme"`
 	SyncConfig  types.Object `tfsdk:"sync_config"`
 	Description types.String `tfsdk:"description"`
+	// Client-side deletion gate checked in Delete. The API has no such field,
+	// but changing it is still an update, which re-sends the repo's settings.
+	// Null is treated as true.
+	DeletionProtection types.Bool `tfsdk:"deletion_protection"`
 	// Image tier (e.g. APPLICATION, BASE, etc.)
 	Tier       types.String `tfsdk:"tier"`
 	Aliases    types.List   `tfsdk:"aliases"`
@@ -86,7 +94,7 @@ func (r *imageRepoResource) Metadata(_ context.Context, req resource.MetadataReq
 // Schema defines the schema for the resource.
 func (r *imageRepoResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Image repo (note: delete is purposefully a no-op).",
+		Description: "Image repo. Deletion is protected by default; see the deletion_protection attribute.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:   "The UIDP of this repo.",
@@ -109,6 +117,10 @@ func (r *imageRepoResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				Description: "List of bundles associated with this repo. Allowed values are enforced by the Chainguard API.",
 				Optional:    true,
 				ElementType: types.StringType,
+			},
+			"deletion_protection": schema.BoolAttribute{
+				Description: "Whether Terraform is blocked from deleting this image repo. Unset is treated as true. To delete the repo, set this to false and apply before destroying it or removing it from configuration.",
+				Optional:    true,
 			},
 			"readme": schema.StringAttribute{
 				Description: "The README for this repo.",
@@ -249,6 +261,59 @@ func validDescriptionValue(s string) error {
 // ImportState imports resources by ID into the current Terraform state.
 func (r *imageRepoResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// ModifyPlan warns when a plan deletes the repo, either by destroying it or by
+// replacing it after a parent_id change: that the apply will fail while
+// deletion_protection is true or null, or that deletion is permanent once it
+// is false. Enforcement happens in Delete; warnings here are plan-time UX only.
+func (r *imageRepoResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Creates never delete anything.
+	if req.State.Raw.IsNull() {
+		return
+	}
+
+	var state imageRepoResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	action := "destroys"
+	reprotected := false
+	if !req.Plan.Raw.IsNull() {
+		var plan imageRepoResourceModel
+		resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		// parent_id is the only attribute that forces replacement. The
+		// framework does not pass attribute-level RequiresReplace paths to
+		// resource-level ModifyPlan, so compare the values directly. Its
+		// RequiresReplace is unconditional, so an unknown planned value
+		// (for example a parent group created in the same plan) also
+		// replaces the repo and gets the same warning.
+		if plan.ParentID.Equal(state.ParentID) {
+			return
+		}
+		action = "replaces"
+		// Delete reads the flag from state, so turning protection back on
+		// in the same apply does not stop this replacement.
+		reprotected = protoutil.DefaultBool(plan.DeletionProtection, true)
+	}
+
+	if protoutil.DefaultBool(state.DeletionProtection, true) {
+		resp.Diagnostics.AddWarning(
+			"image repo protected from deletion",
+			fmt.Sprintf("This plan %s image repo %q, but deletion_protection is unset or true, so the apply will fail. To delete this repo, apply deletion_protection = false first.", action, state.ID.ValueString()),
+		)
+		return
+	}
+	detail := fmt.Sprintf("This plan %s image repo %q, which permanently deletes it and its tags from the Chainguard registry.", action, state.ID.ValueString())
+	if reprotected {
+		detail += " deletion_protection is read from Terraform state, so turning it back on in this same apply does not stop the deletion. To keep the repo, apply deletion_protection = true before changing parent_id."
+	}
+	resp.Diagnostics.AddWarning("image repo deletion is permanent", detail)
 }
 
 // repoLocks provides per-key locking so that operations on different repos
@@ -704,33 +769,41 @@ func (r *imageRepoResource) Update(ctx context.Context, req resource.UpdateReque
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// Delete is purposefully a no-op so we don't accidentally delete repos with terraform.
-// Instead, delete them with "chainctl img rm".
+// Delete deletes the resource and removes the Terraform state on success.
 func (r *imageRepoResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	// When not running acceptance tests, add an error to resp so Terraform does not automatically remove this resource from state.
-	// See https://developer.hashicorp.com/terraform/plugin/framework/resources/delete#caveats for details.
-	if !r.prov.testing {
-		resp.Diagnostics.AddError("not implemented", "Image repos cannot be deleted through Terraform. Use `chainctl img repo rm` to manually delete.")
-		return
-	}
-
 	// Read the current state into the resource model.
 	var state imageRepoResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	tflog.Info(ctx, fmt.Sprintf("ACCEPTANCE TEST: delete image repo request: %s", state.ID))
+	id := state.ID.ValueString()
+
+	// NB: When not set, deletion_protection is treated as true.
+	// Erroring here keeps the resource in state; deletion requires two steps:
+	// apply deletion_protection = false, then run the destroy again.
+	if protoutil.DefaultBool(state.DeletionProtection, true) {
+		resp.Diagnostics.AddError(
+			"image repo protected from deletion",
+			fmt.Sprintf("Image repo %q cannot be deleted because deletion_protection is unset or true. Deleting an image repo permanently removes it and its tags from the Chainguard registry. To delete this repo, apply deletion_protection = false, then run the destroy again.", id),
+		)
+		return
+	}
+	tflog.Info(ctx, fmt.Sprintf("delete image repo request: %s", id))
 
 	// Lock to prevent concurrent operations on the same repo.
-	unlock := lockRepo(state.ID.ValueString())
+	unlock := lockRepo(id)
 	defer unlock()
 
-	id := state.ID.ValueString()
 	_, err := r.prov.client.Registry().Registry().DeleteRepo(ctx, &registry.DeleteRepoRequest{
 		Id: id,
 	})
 	if err != nil {
+		// The repo is already gone, which is the outcome the destroy wanted.
+		if status.Code(err) == codes.NotFound {
+			tflog.Info(ctx, fmt.Sprintf("image repo %s already deleted", id))
+			return
+		}
 		resp.Diagnostics.Append(errorToDiagnostic(err, fmt.Sprintf("failed to delete image repo %q", id)))
 		return
 	}

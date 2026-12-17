@@ -83,6 +83,9 @@ resource "chainguard_image_repo" "tag_example" {
   parent_id   = %q
   name        = %q
   bundles     = %s
+
+  # Lets the test's final destroy delete the repo.
+  deletion_protection = false
 }
 
 resource "chainguard_image_tag" "tag_example" {

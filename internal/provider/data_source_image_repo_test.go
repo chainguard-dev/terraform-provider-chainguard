@@ -28,8 +28,9 @@ func TestAccImageRepoDataSource(t *testing.T) {
 			{
 				Config: fmt.Sprintf(`
 resource "chainguard_image_repo" "test" {
-  parent_id = %q
-  name      = %q
+  parent_id           = %q
+  name                = %q
+  deletion_protection = false
 }
 
 data "chainguard_image_repo" "test" {
