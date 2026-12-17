@@ -6,7 +6,7 @@ require (
 	chainguard.dev/apko v1.5.3
 	chainguard.dev/sdk v0.3.8
 	github.com/chainguard-dev/clog v1.8.1
-	github.com/coreos/go-oidc/v3 v3.21.0
+	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/google/go-cmp v0.7.0
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4
 	github.com/hashicorp/terraform-plugin-docs v0.25.0
