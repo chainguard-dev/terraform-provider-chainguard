@@ -67,6 +67,14 @@ func TestAllDataSources_SchemaMatchesModel(t *testing.T) {
 			topLevelModel: groupDataSourceModel{},
 		},
 		{
+			name:          "chainguard_policy",
+			dataSource:    NewPolicyDataSource(),
+			topLevelModel: policyDataSourceModel{},
+			nestedItems: []nestedItemTestCase{
+				{attrPath: []string{"parameter_schemas"}, model: parameterSchemaModel{}},
+			},
+		},
+		{
 			name:          "chainguard_identity",
 			dataSource:    NewIdentityDataSource(),
 			topLevelModel: identityDataSourceModel{},
