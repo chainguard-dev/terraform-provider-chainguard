@@ -132,6 +132,7 @@ func (p *Provider) DataSources(_ context.Context) []func() datasource.DataSource
 		NewRoleDataSource,
 		NewImageRepoDataSource,
 		NewImageReposDataSource,
+		NewPolicyDataSource,
 		NewVersionsDataSource,
 	}
 }
@@ -150,6 +151,9 @@ func (p *Provider) Resources(_ context.Context) []func() resource.Resource {
 		NewImageOverlayResource,
 		NewImageOverlayBindingResource,
 		NewImageTagResource,
+		NewPolicyResource,
+		NewPolicyBindingResource,
+		NewPolicyOverrideResource,
 		NewRoleResource,
 		NewRolebindingResource,
 		NewSubscriptionResource,
