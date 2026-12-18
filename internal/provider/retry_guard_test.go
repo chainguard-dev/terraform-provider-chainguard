@@ -833,6 +833,7 @@ var reviewedPackages = map[string]bool{
 	"google.golang.org/protobuf/proto":                                true,
 	"google.golang.org/protobuf/testing/protocmp":                     true,
 	"google.golang.org/protobuf/types/known/durationpb":               true,
+	"google.golang.org/protobuf/types/known/structpb":                 true,
 	"google.golang.org/protobuf/types/known/timestamppb":              true,
 	"gopkg.in/yaml.v2": true,
 	"maps":             true,
