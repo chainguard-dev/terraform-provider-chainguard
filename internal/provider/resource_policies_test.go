@@ -19,6 +19,7 @@ import (
 	common "chainguard.dev/sdk/proto/platform/common/v1"
 	policies "chainguard.dev/sdk/proto/platform/policies/v1"
 	policiestest "chainguard.dev/sdk/proto/platform/policies/v1/test"
+	platformtest "chainguard.dev/sdk/proto/platform/test"
 )
 
 const (
@@ -99,63 +100,160 @@ func TestParametersRoundTrip(t *testing.T) {
 
 func TestPolicyBindingModel(t *testing.T) {
 	ctx := t.Context()
-	rts, _ := types.SetValueFrom(ctx, types.StringType, []string{"registry.chainguard.dev/Repo"})
+	rts, _ := types.SetValueFrom(ctx, types.StringType, []string{"libraries.chainguard.dev/NPMPackage"})
 	plan := policyBindingResourceModel{
-		ID:            types.StringNull(),
-		ParentID:      types.StringValue(testPolicyOrg),
-		Policy:        types.StringValue(testPolicyID),
-		Mode:          types.StringValue("DRY_RUN"),
-		ResourceTypes: types.SetUnknown(types.StringType),
-		Parameters:    types.StringValue(`{ "days": 14 }`),
+		ID:                 types.StringNull(),
+		ParentID:           types.StringValue(testPolicyOrg),
+		Policy:             types.StringValue(testPolicyID),
+		Mode:               types.StringValue("DRY_RUN"),
+		ResourceTypes:      types.SetUnknown(types.StringType),
+		Parameters:         types.StringValue(`{ "blocked_purls": ["pkg:npm/@angular/core"] }`),
+		ResolvedParameters: types.StringUnknown(),
 	}
 	b, diags := plan.toBinding(ctx)
 	if diags.HasError() {
 		t.Fatalf("toBinding: %v", diags)
 	}
+	purls := func(p string) *structpb.Value {
+		return structpb.NewListValue(&structpb.ListValue{Values: []*structpb.Value{structpb.NewStringValue(p)}})
+	}
 	want := &policies.Binding{
 		Policy:     testPolicyID,
 		Mode:       policies.PolicyMode_POLICY_MODE_DRY_RUN,
-		Parameters: map[string]*structpb.Value{"days": structpb.NewNumberValue(14)},
+		Parameters: map[string]*structpb.Value{"blocked_purls": purls("pkg:npm/@angular/core")},
 	}
 	if diff := cmp.Diff(want, b, protocmp.Transform()); diff != "" {
 		t.Errorf("toBinding (-want, +got):\n%s", diff)
 	}
 
-	// The API's response fills the computed attributes and keeps the
-	// parameters as written.
+	// The API canonicalizes the PURL. After the create, parameters keep the
+	// value as written, so Terraform sees the result it planned, and the
+	// API's answer goes in resolved_parameters.
 	got := &policies.Binding{
 		Id:            testPolicyBinding,
 		Policy:        testPolicyID,
 		Mode:          policies.PolicyMode_POLICY_MODE_DRY_RUN,
-		ResourceTypes: []string{"registry.chainguard.dev/Repo"},
-		Parameters:    map[string]*structpb.Value{"days": structpb.NewNumberValue(14)},
+		ResourceTypes: []string{"libraries.chainguard.dev/NPMPackage"},
+		Parameters:    map[string]*structpb.Value{"blocked_purls": purls("pkg:npm/%40angular/core")},
 	}
-	if diags := plan.fromBinding(ctx, got); diags.HasError() {
+	if diags := plan.fromBinding(ctx, got, true /* written */); diags.HasError() {
 		t.Fatalf("fromBinding: %v", diags)
 	}
 	wantModel := policyBindingResourceModel{
-		ID:            types.StringValue(testPolicyBinding),
-		ParentID:      types.StringValue(testPolicyOrg),
-		Policy:        types.StringValue(testPolicyID),
-		Mode:          types.StringValue("DRY_RUN"),
-		ResourceTypes: rts,
-		Parameters:    types.StringValue(`{ "days": 14 }`),
+		ID:                 types.StringValue(testPolicyBinding),
+		ParentID:           types.StringValue(testPolicyOrg),
+		Policy:             types.StringValue(testPolicyID),
+		Mode:               types.StringValue("DRY_RUN"),
+		ResourceTypes:      rts,
+		Parameters:         types.StringValue(`{ "blocked_purls": ["pkg:npm/@angular/core"] }`),
+		ResolvedParameters: types.StringValue(`{"blocked_purls":["pkg:npm/%40angular/core"]}`),
 	}
 	if diff := cmp.Diff(wantModel, plan); diff != "" {
-		t.Errorf("fromBinding (-want, +got):\n%s", diff)
+		t.Errorf("fromBinding after create (-want, +got):\n%s", diff)
 	}
 
-	// No parameters in the API and none configured stays null.
-	noParams := policyBindingResourceModel{Parameters: types.StringNull()}
-	noParams.fromBinding(ctx, &policies.Binding{Id: testPolicyBinding})
-	if !noParams.Parameters.IsNull() {
-		t.Errorf("fromBinding with no parameters: got = %v, want null", noParams.Parameters)
+	// A refresh that reads the same answer back changes nothing.
+	if diags := plan.fromBinding(ctx, got, false /* written */); diags.HasError() {
+		t.Fatalf("fromBinding: %v", diags)
 	}
-	// An empty object as written stays as written.
-	empty := policyBindingResourceModel{Parameters: types.StringValue(`{}`)}
-	empty.fromBinding(ctx, &policies.Binding{Id: testPolicyBinding})
-	if empty.Parameters.ValueString() != `{}` {
-		t.Errorf("fromBinding with {}: got = %v, want {}", empty.Parameters)
+	if diff := cmp.Diff(wantModel, plan); diff != "" {
+		t.Errorf("fromBinding on refresh (-want, +got):\n%s", diff)
+	}
+}
+
+func TestParametersState(t *testing.T) {
+	const days7 = `{"days":7}`
+	for _, c := range []struct {
+		name     string
+		current  types.String
+		stored   types.String
+		resolved string
+		written  bool
+		want     types.String
+	}{{
+		name:     "a default filled in on create is not a change",
+		current:  types.StringNull(),
+		stored:   types.StringUnknown(),
+		resolved: days7,
+		written:  true,
+		want:     types.StringNull(),
+	}, {
+		name:     "a default filled in is kept out on refresh",
+		current:  types.StringNull(),
+		stored:   types.StringValue(days7),
+		resolved: days7,
+		want:     types.StringNull(),
+	}, {
+		name:     "changed outside terraform",
+		current:  types.StringNull(),
+		stored:   types.StringValue(days7),
+		resolved: `{"days":30}`,
+		want:     types.StringValue(`{"days":30}`),
+	}, {
+		name:     "import takes the API's parameters",
+		current:  types.StringNull(),
+		stored:   types.StringNull(),
+		resolved: days7,
+		want:     types.StringValue(days7),
+	}, {
+		name:     "import of a binding with no parameters",
+		current:  types.StringNull(),
+		stored:   types.StringNull(),
+		resolved: `{}`,
+		want:     types.StringNull(),
+	}, {
+		name:     "parameters cleared outside terraform keep an empty object as written",
+		current:  types.StringValue(`{}`),
+		stored:   types.StringValue(days7),
+		resolved: `{}`,
+		want:     types.StringValue(`{}`),
+	}} {
+		t.Run(c.name, func(t *testing.T) {
+			got := parametersState(c.current, c.stored, c.resolved, c.written)
+			if !got.Equal(c.want) {
+				t.Errorf("parametersState: got = %v, want = %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestPolicyBindingResourceTypes(t *testing.T) {
+	filter := func(id string) *policies.PolicyFilter {
+		return &policies.PolicyFilter{
+			Uidp:     &common.UIDPFilter{Ids: []string{id}},
+			PageSize: v2iter.DefaultPageSize,
+		}
+	}
+	missing := testPolicyOrg + "/9999999999999999"
+	r := &policyBindingResource{managedResource{prov: &providerData{
+		client: platformtest.MockPlatformClients{
+			PoliciesClient: policiestest.MockPoliciesClients{
+				PoliciesOnClient: policiestest.MockPoliciesClient{
+					OnListPolicies: []policiestest.OnListPolicies{{
+						Given: filter(testPolicyID),
+						List: &policies.PolicyList{Items: []*policies.Policy{{
+							Id:                    testPolicyID,
+							Name:                  "cooldown",
+							SupportedResourceType: "libraries.chainguard.dev/NPMPackage@v1",
+						}}},
+					}, {
+						Given: filter(missing),
+						List:  &policies.PolicyList{},
+					}},
+				},
+			},
+		},
+	}}}
+
+	got, err := r.policyResourceTypes(t.Context(), testPolicyID)
+	if err != nil {
+		t.Fatalf("policyResourceTypes: %v", err)
+	}
+	if diff := cmp.Diff([]string{"libraries.chainguard.dev/NPMPackage"}, got); diff != "" {
+		t.Errorf("policyResourceTypes (-want, +got):\n%s", diff)
+	}
+	if _, err := r.policyResourceTypes(t.Context(), missing); err == nil {
+		t.Error("policyResourceTypes of a missing policy: want an error")
 	}
 }
 
@@ -293,16 +391,21 @@ func TestTimestampState(t *testing.T) {
 
 func TestArtifactIDState(t *testing.T) {
 	for _, c := range []struct {
-		current, got, want string
+		name    string
+		current types.String
+		got     string
+		want    string
 	}{
-		{current: "pkg:npm/left-pad@1.3.0", got: "pkg:npm/left-pad@1.3.0", want: "pkg:npm/left-pad@1.3.0"},
-		{current: "pkg:pypi/Django", got: "pkg:pypi/django", want: "pkg:pypi/Django"},
-		{current: "cgr.dev/acme/python@sha256:abc", got: "sha256:abc", want: "cgr.dev/acme/python@sha256:abc"},
-		{current: "pkg:npm/left-pad", got: "pkg:npm/right-pad", want: "pkg:npm/right-pad"},
+		{name: "scoped npm package", current: types.StringValue("pkg:npm/@angular/core@1.0.0"), got: "pkg:npm/%40angular/core@1.0.0", want: "pkg:npm/@angular/core@1.0.0"},
+		{name: "PyPI name", current: types.StringValue("pkg:pypi/Django"), got: "pkg:pypi/django", want: "pkg:pypi/Django"},
+		{name: "repo and digest", current: types.StringValue("cgr.dev/acme/python@sha256:abc"), got: "sha256:abc", want: "cgr.dev/acme/python@sha256:abc"},
+		{name: "import", current: types.StringNull(), got: "pkg:npm/%40angular/core@1.0.0", want: "pkg:npm/%40angular/core@1.0.0"},
 	} {
-		if got := artifactIDState(types.StringValue(c.current), c.got); got.ValueString() != c.want {
-			t.Errorf("artifactIDState(%q, %q): got = %v, want = %q", c.current, c.got, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if got := artifactIDState(c.current, c.got); got.ValueString() != c.want {
+				t.Errorf("artifactIDState(%v, %q): got = %v, want = %q", c.current, c.got, got, c.want)
+			}
+		})
 	}
 }
 

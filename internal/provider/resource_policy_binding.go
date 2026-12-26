@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -54,6 +55,8 @@ type policyBindingResourceModel struct {
 	Mode          types.String `tfsdk:"mode"`
 	ResourceTypes types.Set    `tfsdk:"resource_types"`
 	Parameters    types.String `tfsdk:"parameters"`
+
+	ResolvedParameters types.String `tfsdk:"resolved_parameters"`
 }
 
 func (r *policyBindingResource) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -98,8 +101,8 @@ func (r *policyBindingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.String{stringvalidator.OneOf("ENFORCED", "DRY_RUN")},
 			},
 			"resource_types": schema.SetAttribute{
-				Description: "The unversioned resource types the binding applies to, such as `registry.chainguard.dev/Repo`. " +
-					"Left unset, Chainguard chooses them from the policy.",
+				Description: "The unversioned resource types the binding applies to, such as `libraries.chainguard.dev/NPMPackage`. " +
+					"A binding applies only to its policy's resource type, so this is left unset to take that type.",
 				Optional:      true,
 				Computed:      true,
 				ElementType:   types.StringType,
@@ -108,9 +111,15 @@ func (r *policyBindingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"parameters": schema.StringAttribute{
 				Description: "The values of the policy's parameters, as a JSON object keyed by parameter name. " +
 					"Use `jsonencode`, e.g. `jsonencode({ days = 14 })`. The valid keys and value types are the policy's `parameter_schemas`, " +
-					"which the `chainguard_policy` data source returns. A parameter left out takes its default.",
+					"which the `chainguard_policy` data source returns. A parameter left out takes its default. " +
+					"This keeps the value as written; `resolved_parameters` has the values Chainguard applies.",
 				Optional:   true,
 				Validators: []validator.String{validJSONObject()},
+			},
+			"resolved_parameters": schema.StringAttribute{
+				Description: "The parameter values Chainguard applies, as a JSON object: `parameters` with defaults filled in " +
+					"and values such as PURLs in canonical form.",
+				Computed: true,
 			},
 		},
 	}
@@ -143,8 +152,13 @@ func (m *policyBindingResourceModel) toBinding(ctx context.Context) (*policies.B
 	return b, diags
 }
 
-// fromBinding sets the model from the API binding.
-func (m *policyBindingResourceModel) fromBinding(ctx context.Context, b *policies.Binding) diag.Diagnostics {
+// fromBinding sets the model from the API binding. After a create or an
+// update, written is true and parameters keep the value as configured: the API
+// fills in defaults and canonicalizes values, so its answer is stored in
+// resolved_parameters instead. On a read, parameters change only when the
+// API's answer differs from the stored resolved_parameters, which means they
+// were changed outside of Terraform, or there is nothing stored, on import.
+func (m *policyBindingResourceModel) fromBinding(ctx context.Context, b *policies.Binding, written bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 	m.ID = types.StringValue(b.GetId())
 	m.ParentID = types.StringValue(uidp.Parent(b.GetId()))
@@ -155,20 +169,57 @@ func (m *policyBindingResourceModel) fromBinding(ctx context.Context, b *policie
 	diags.Append(d...)
 	m.ResourceTypes = rts
 
-	if len(b.GetParameters()) == 0 {
-		// An empty object and no parameters mean the same thing: keep what was written.
-		if m.Parameters.IsUnknown() || (!m.Parameters.IsNull() && !jsonEqual(m.Parameters.ValueString(), "{}")) {
-			m.Parameters = types.StringNull()
-		}
-		return diags
-	}
-	js, err := parametersToJSON(b.GetParameters())
+	resolved, err := parametersToJSON(b.GetParameters())
 	if err != nil {
 		diags.AddError("failed to encode binding parameters", err.Error())
 		return diags
 	}
-	m.Parameters = jsonState(m.Parameters, js)
+	m.Parameters = parametersState(m.Parameters, m.ResolvedParameters, resolved, written)
+	m.ResolvedParameters = types.StringValue(resolved)
 	return diags
+}
+
+// parametersState returns the parameters to store, given the current value,
+// the stored resolved_parameters, and the API's resolved parameters.
+func parametersState(current, stored types.String, resolved string, written bool) types.String {
+	if written {
+		return current
+	}
+	if !stored.IsNull() && !stored.IsUnknown() && jsonEqual(stored.ValueString(), resolved) {
+		return current
+	}
+	// Changed outside of Terraform, or imported.
+	if jsonEqual(resolved, "{}") {
+		if !current.IsNull() && jsonEqual(current.ValueString(), "{}") {
+			return current
+		}
+		return types.StringNull()
+	}
+	return jsonState(current, resolved)
+}
+
+// unversionedResourceType drops the "@<version>" suffix of a policy's
+// supported_resource_type, which a binding's resource_types don't carry.
+func unversionedResourceType(t string) string {
+	unversioned, _, _ := strings.Cut(t, "@")
+	return unversioned
+}
+
+// policyResourceTypes returns the resource types of a binding of policy: the
+// policy's own type. The API refuses a binding of any other type, and reads an
+// empty list as the image type.
+func (r *policyBindingResource) policyResourceTypes(ctx context.Context, policy string) ([]string, error) {
+	p, err := getPolicy(ctx, r.prov.client.Policies(), policy)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("policy %q not found", policy)
+	}
+	if p.GetSupportedResourceType() == "" {
+		return nil, fmt.Errorf("policy %q has no supported_resource_type", policy)
+	}
+	return []string{unversionedResourceType(p.GetSupportedResourceType())}, nil
 }
 
 // Create creates the resource and sets the initial Terraform state.
@@ -185,6 +236,14 @@ func (r *policyBindingResource) Create(ctx context.Context, req resource.CreateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if len(b.ResourceTypes) == 0 {
+		rts, err := r.policyResourceTypes(ctx, b.GetPolicy())
+		if err != nil {
+			resp.Diagnostics.Append(errorToDiagnostic(err, "failed to look up the policy's resource type"))
+			return
+		}
+		b.ResourceTypes = rts
+	}
 
 	// Retry on PermissionDenied to handle eventual consistency when the
 	// parent group was just created in the same apply.
@@ -199,7 +258,7 @@ func (r *policyBindingResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	resp.Diagnostics.Append(plan.fromBinding(ctx, created)...)
+	resp.Diagnostics.Append(plan.fromBinding(ctx, created, true /* written */)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -223,7 +282,7 @@ func (r *policyBindingResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	resp.Diagnostics.Append(state.fromBinding(ctx, b)...)
+	resp.Diagnostics.Append(state.fromBinding(ctx, b, false /* written */)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -250,7 +309,7 @@ func (r *policyBindingResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	resp.Diagnostics.Append(plan.fromBinding(ctx, updated)...)
+	resp.Diagnostics.Append(plan.fromBinding(ctx, updated, true /* written */)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

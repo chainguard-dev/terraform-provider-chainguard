@@ -8,7 +8,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -163,18 +162,15 @@ func (m *policyOverrideResourceModel) fromOverride(o *policies.Override) {
 	}
 }
 
-// artifactIDState returns the artifact_id to store. The API stores only the
-// digest of "<repo>@<digest>" and may canonicalize a PURL's case, so the
-// value as written is kept when it names the same artifact.
+// artifactIDState returns the artifact_id to store. The API stores a
+// canonical form, such as the bare digest of "<repo>@<digest>" or a PURL with
+// its npm scope percent-encoded, and artifact_id can't change on an existing
+// override, so the configured value is kept. The API's is taken on import.
 func artifactIDState(current types.String, got string) types.String {
-	if current.IsNull() || current.IsUnknown() {
+	if current.IsNull() || current.IsUnknown() || current.ValueString() == "" {
 		return types.StringValue(got)
 	}
-	c := current.ValueString()
-	if strings.EqualFold(c, got) || strings.HasSuffix(c, "@"+got) {
-		return current
-	}
-	return types.StringValue(got)
+	return current
 }
 
 // timestampState returns the RFC 3339 value to store for a timestamp. The

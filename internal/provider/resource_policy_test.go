@@ -47,7 +47,9 @@ func TestAccResourcePolicy(t *testing.T) {
 		),
 		Steps: []resource.TestStep{
 			{
-				Config: testAccResourcePolicy(parentID, name, "first", "DRY_RUN", 7),
+				// No parameters: the API fills in the default, which must not
+				// show as a change to parameters.
+				Config: testAccResourcePolicy(parentID, name, "first", "DRY_RUN", "null"),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("chainguard_policy.test", "parent_id", parentID),
 					resource.TestCheckResourceAttr("chainguard_policy.test", "name", name),
@@ -59,6 +61,9 @@ func TestAccResourcePolicy(t *testing.T) {
 					resource.TestCheckResourceAttr("chainguard_policy_binding.test", "parent_id", parentID),
 					resource.TestCheckResourceAttrPair("chainguard_policy_binding.test", "policy", "chainguard_policy.test", "id"),
 					resource.TestCheckResourceAttr("chainguard_policy_binding.test", "mode", "DRY_RUN"),
+					resource.TestCheckNoResourceAttr("chainguard_policy_binding.test", "parameters"),
+					resource.TestCheckResourceAttr("chainguard_policy_binding.test", "resolved_parameters", `{"max_age_days":30}`),
+					resource.TestCheckTypeSetElemAttr("chainguard_policy_binding.test", "resource_types.*", "registry.chainguard.dev/Repo"),
 				),
 			},
 			{
@@ -70,20 +75,23 @@ func TestAccResourcePolicy(t *testing.T) {
 				ResourceName:      "chainguard_policy_binding.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				// Import takes the API's parameters, defaults included.
+				ImportStateVerifyIgnore: []string{"parameters"},
 			},
 			// Update the policy and the binding in place.
 			{
-				Config: testAccResourcePolicy(parentID, name, "second", "ENFORCED", 14),
+				Config: testAccResourcePolicy(parentID, name, "second", "ENFORCED", "jsonencode({ max_age_days = 14 })"),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("chainguard_policy.test", "description", "second"),
 					resource.TestCheckResourceAttr("chainguard_policy_binding.test", "mode", "ENFORCED"),
+					resource.TestCheckResourceAttr("chainguard_policy_binding.test", "resolved_parameters", `{"max_age_days":14}`),
 				),
 			},
 		},
 	})
 }
 
-func testAccResourcePolicy(parentID, name, description, mode string, maxAge int) string {
+func testAccResourcePolicy(parentID, name, description, mode, parameters string) string {
 	const tmpl = `
 resource "chainguard_policy" "test" {
   parent_id               = %q
@@ -111,14 +119,15 @@ resource "chainguard_policy_binding" "test" {
   parent_id  = %q
   policy     = chainguard_policy.test.id
   mode       = %q
-  parameters = jsonencode({ max_age_days = %d })
+  parameters = %s
 }
 `
-	return fmt.Sprintf(tmpl, parentID, name, description, testAccAllowAll, parentID, mode, maxAge)
+	return fmt.Sprintf(tmpl, parentID, name, description, testAccAllowAll, parentID, mode, parameters)
 }
 
 // TestAccResourcePolicyBinding_libraries binds Chainguard's system cooldown
-// policy for npm packages.
+// and blocklist policies for npm packages. Neither sets resource_types, and
+// the blocklist's scoped package comes back percent-encoded.
 func TestAccResourcePolicyBinding_libraries(t *testing.T) {
 	if os.Getenv(EnvAccLibraries) == "" {
 		t.Skipf("%s is not set; the organization may not be entitled to Chainguard Libraries", EnvAccLibraries)
@@ -137,6 +146,9 @@ func TestAccResourcePolicyBinding_libraries(t *testing.T) {
 					resource.TestCheckResourceAttr("data.chainguard_policy.cooldown", "policy_type", "SYSTEM"),
 					resource.TestCheckResourceAttrPair("chainguard_policy_binding.cooldown", "policy", "data.chainguard_policy.cooldown", "id"),
 					resource.TestCheckResourceAttr("chainguard_policy_binding.cooldown", "mode", "DRY_RUN"),
+					resource.TestCheckTypeSetElemAttr("chainguard_policy_binding.cooldown", "resource_types.*", "libraries.chainguard.dev/NPMPackage"),
+					resource.TestCheckResourceAttrSet("chainguard_policy_binding.cooldown", "resolved_parameters"),
+					resource.TestCheckResourceAttr("chainguard_policy_binding.blocklist", "parameters", `{"blocked_purls":["pkg:npm/@angular/core"]}`),
 				),
 			},
 			{
@@ -160,8 +172,21 @@ resource "chainguard_policy_binding" "cooldown" {
   policy    = data.chainguard_policy.cooldown.id
   mode      = %q
 }
+
+data "chainguard_policy" "blocklist" {
+  name                    = "blocklist"
+  supported_resource_type = "libraries.chainguard.dev/NPMPackage@v1"
+  policy_type             = "SYSTEM"
+}
+
+resource "chainguard_policy_binding" "blocklist" {
+  parent_id  = %q
+  policy     = data.chainguard_policy.blocklist.id
+  mode       = "DRY_RUN"
+  parameters = jsonencode({ blocked_purls = ["pkg:npm/@angular/core"] })
+}
 `
-	return fmt.Sprintf(tmpl, parentID, mode)
+	return fmt.Sprintf(tmpl, parentID, mode, parentID)
 }
 
 func TestAccResourcePolicyOverride(t *testing.T) {

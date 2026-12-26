@@ -62,12 +62,13 @@ resource "chainguard_policy_binding" "blocklist" {
 ### Optional
 
 - `mode` (String) How the policy is enforced: `ENFORCED` withholds an artifact that doesn't satisfy the policy, `DRY_RUN` allows it and records the outcome. Defaults to `ENFORCED`.
-- `parameters` (String) The values of the policy's parameters, as a JSON object keyed by parameter name. Use `jsonencode`, e.g. `jsonencode({ days = 14 })`. The valid keys and value types are the policy's `parameter_schemas`, which the `chainguard_policy` data source returns. A parameter left out takes its default.
-- `resource_types` (Set of String) The unversioned resource types the binding applies to, such as `registry.chainguard.dev/Repo`. Left unset, Chainguard chooses them from the policy.
+- `parameters` (String) The values of the policy's parameters, as a JSON object keyed by parameter name. Use `jsonencode`, e.g. `jsonencode({ days = 14 })`. The valid keys and value types are the policy's `parameter_schemas`, which the `chainguard_policy` data source returns. A parameter left out takes its default. This keeps the value as written; `resolved_parameters` has the values Chainguard applies.
+- `resource_types` (Set of String) The unversioned resource types the binding applies to, such as `libraries.chainguard.dev/NPMPackage`. A binding applies only to its policy's resource type, so this is left unset to take that type.
 
 ### Read-Only
 
 - `id` (String) The UIDP of this binding.
+- `resolved_parameters` (String) The parameter values Chainguard applies, as a JSON object: `parameters` with defaults filled in and values such as PURLs in canonical form.
 
 ## Import
 
