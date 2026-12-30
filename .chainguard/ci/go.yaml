@@ -34,7 +34,7 @@ checks:
         - go-1.27~1.27
         - bash
         - git
-        - golangci-lint~2.15
+        - golangci-lint~2.16
         - terraform-1.17~1.17
       vars:
         GOTOOLCHAIN: local
