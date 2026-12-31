@@ -3,8 +3,8 @@ module github.com/chainguard-dev/terraform-provider-chainguard
 go 1.27.0
 
 require (
-	chainguard.dev/apko v1.5.20
-	chainguard.dev/sdk v0.5.107
+	chainguard.dev/apko v1.5.26
+	chainguard.dev/sdk v0.5.127
 	github.com/chainguard-dev/clog v1.8.1
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/google/go-cmp v0.7.0
